@@ -1,19 +1,11 @@
-public class ApiResponse
+
+using Swipeclock.Models;
+
+public class ApiResponseBaseEmployee : ApiResponsePaged<Employee>
 {
-    public string? SiteId { get; set; }
 }
 
-public class ApiResponseEmployee : ApiResponse
-{
-    public int TotalCount { get; set; }
-    public int TotalPages { get; set; }
-    public string? PrevPageLink { get; set; }
-    public string? NextPageLink { get; set; }
-    public int ResultCount { get; set; }
-    public List<Employee> Results { get; set; } = new();
-}
-
-public class Employee
+public class Employee : SwipeClockSiteRecordBase
 {
     public long RecordNumber { get; set; }
     public string? EmployeeCode { get; set; }
@@ -24,7 +16,6 @@ public class Employee
     public string? Phone { get; set; }
     public string? Email { get; set; }
     public string? StartDate { get; set; }
-    public string? EndDate { get; set; }
     public bool ExportBlock { get; set; }
     public bool WebClockEnabled { get; set; }
     public bool EnforceSchedule { get; set; }

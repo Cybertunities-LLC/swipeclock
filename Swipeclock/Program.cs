@@ -6,7 +6,7 @@ using Swipeclock;
 using var client = new HttpClient();
 
 // Parse Site IDs
-var csvPath = Path.Combine( AppContext.BaseDirectory, "Swipeclock-Sites.csv" );
+var csvPath = Path.Combine(AppContext.BaseDirectory, "Swipeclock-Sites.csv");
 
 var siteIds = CsvHelper.GetSiteIdsFromCsv(csvPath);
 
@@ -15,26 +15,36 @@ if (siteIds.Count == 0)
     throw new InvalidOperationException($"No site IDs were found in '{csvPath}'.");
 }
 
+DateTimeOffset snapshotTime = DateTimeOffset.UtcNow;
+
+// NOTE: API calls to get Swipeclock accruals, bulletins, payroll activities return a 404 error
 for (int i = 0; i < siteIds.Count; i++)
 {
     string token = await SwipeclockHelper.GetSwipeclockApiToken(siteIds[i]);
-    
-    // TODO: get accruals
-    // TODO: why is this returning a 400
-    // var accruals = await SwipeclockHelper.GetSwipeclockApiResult(siteIds[i], token, "accruals");
-    // Console.WriteLine(accruals);
-    
-    // TODO: get groups
-    // TODO: finish this by serializing it to a class
-    var groups = await SwipeclockHelper.GetSwipeclockApiResult(siteIds[i], token, "groups");
-    Console.WriteLine(groups);
 
-    // TODO: get accrual activity
-
-    // TODO: get accrual schema
+    // get groups
+    var groups = await SwipeclockHelper.GetSwipeclockApiResult<Groups>(siteIds[i], token, "groups");
+    groups?.SetSnapshotAtUtc(snapshotTime);
 
     // get employees
-    ApiResponseEmployee? employees = await SwipeclockHelper.GetSwipeclockApiResult<ApiResponseEmployee>(siteIds[i], token, "employees");
+    var employees =
+        await SwipeclockHelper.GetSwipeclockApiPagedResult
+            <ApiResponseBaseEmployee, Employee>(siteIds[i], token, "employees");
+    employees?.SetSnapshotAtUtc(snapshotTime);
+
+    // get logins
+    var logins =
+        await SwipeclockHelper.GetSwipeclockApiPagedResult
+            <ApiResponseLogins, Login>(siteIds[i], token, "logins");
+    logins?.SetSnapshotAtUtc(snapshotTime);
+
+    // get rules
+    var rules = await SwipeclockHelper.GetSwipeclockApiResult<ApiResponseRules>(siteIds[i], token, "rules");
+    rules?.SetSnapshotAtUtc(snapshotTime);
+
+    // TODO: get integrated scheduling rule
+
+    // TODO: Get WFH Accrual Rules
 
     // TODO: get timecards
 
@@ -43,18 +53,6 @@ for (int i = 0; i < siteIds.Count; i++)
     // TODO: get timecard summary
 
     // TODO: get time off requests
-
-    // TODO: get Payroll Activities
-
-    // TODO: get Payroll Activities Schemas
-
-    // TODO: get rules
-
-    // TODO: get integrated scheduling rule
-
-    // TODO: Get WFH Accrual Rules
-
-    // TODO: get logins
 
     // TODO: get schedules
 
