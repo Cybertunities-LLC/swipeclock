@@ -195,4 +195,33 @@ public class SwipeclockHelper
 
         return combined;
     }
+    
+    // TEMP:
+    public static async Task<string> GetSwipeclockApiResult(
+        string siteId,
+        string token,
+        string endpointMethod)
+    {
+        string endpointUrl =
+            $"https://twpapi.payrollservers.us/api/{siteId}/{endpointMethod}";
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, endpointUrl);
+
+        request.Headers.Authorization =
+            new AuthenticationHeaderValue("Bearer", token);
+
+        try
+        {
+            using var response = await client.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+            string json = await response.Content.ReadAsStringAsync();
+            return json;
+        }
+        catch (HttpRequestException e)
+        {
+            Console.WriteLine($"HTTP request failed: {e.Message}");
+            Console.WriteLine($"Status: {e.StatusCode}");
+            throw;
+        }
+    }
 }

@@ -18,6 +18,8 @@ if (siteIds.Count == 0)
 DateTimeOffset snapshotTime = DateTimeOffset.UtcNow;
 
 // NOTE: API calls to get Swipeclock accruals, bulletins, payroll activities return a 404 error
+// NOTE: Schedules returns all blanks
+// NOTE: Timeoff request schema does not appear to return anything useful
 for (int i = 0; i < siteIds.Count; i++)
 {
     string token = await SwipeclockHelper.GetSwipeclockApiToken(siteIds[i]);
@@ -42,25 +44,32 @@ for (int i = 0; i < siteIds.Count; i++)
     var rules = await SwipeclockHelper.GetSwipeclockApiResult<ApiResponseRules>(siteIds[i], token, "rules");
     rules?.SetSnapshotAtUtc(snapshotTime);
 
-    // TODO: get integrated scheduling rule
+    // get timecards
+    var timecards = await SwipeclockHelper.GetSwipeclockApiResult<ApiResponseTimecards>(siteIds[i], token, "timecards");
+    timecards?.SetSnapshotAtUtc(snapshotTime);
 
-    // TODO: Get WFH Accrual Rules
+    // timecard punch status
+    var timecardPunchStatus =
+        await SwipeclockHelper.GetSwipeclockApiResult<ApiResponseTimecardPunchStatus>(siteIds[i], token,
+            "timecards/punchstatus");
+    timecardPunchStatus?.SetSnapshotAtUtc(snapshotTime);
 
-    // TODO: get timecards
+    // timecard summary
+    var timecardSummary =
+        await SwipeclockHelper.GetSwipeclockApiResult<ApiResponseTimecardSummary>(siteIds[i], token,
+            "timecards/summary");
+    timecardSummary?.SetSnapshotAtUtc(snapshotTime);
 
-    // TODO: get timecard punch status
+    // get timeoff requests
+    var timeoffRequests =
+        await SwipeclockHelper.GetSwipeclockApiResult<ApiResponseTimeoffRequests>(siteIds[i], token, "timeoffrequests");
+    timeoffRequests?.SetSnapshotAtUtc(snapshotTime);
 
-    // TODO: get timecard summary
-
-    // TODO: get time off requests
-
-    // TODO: get schedules
-
-    // TODO: ensure I got timecard approval info
-
-    // TODO: anything else ?
-
-    // TODO: repeat for each employee
+    // timeoff request categories
+    var timeoffRequestCategories =
+        await SwipeclockHelper.GetSwipeclockApiResult<ApiResponseTimeoffRequestCategories>(siteIds[i], token,
+            "timeoffrequests/categories");
+    timeoffRequestCategories?.SetSnapshotAtUtc(snapshotTime);
 
     // TODO: push data to Big Query
 }
