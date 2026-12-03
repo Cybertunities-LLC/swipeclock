@@ -1,9 +1,33 @@
 using System.Net.Http.Headers;
 using Swipeclock;
 
-// SEE: https://twpapi.payrollservers.us/swagger/ui/index
+// Swipeclock API SEE: https://twpapi.payrollservers.us/swagger/ui/index
 
-using var client = new HttpClient();
+// Create BigQuery tables if they don't already exist
+
+using var bigQueryClient = await BigQueryHelper.CreateClientAsync();
+await BigQueryHelper.EnsureTableExistsAsync(
+    bigQueryClient,
+    "groups",
+    BigQuerySchemas.Groups());
+
+await BigQueryHelper.EnsureTableExistsAsync(
+    bigQueryClient,
+    "rules",
+    BigQuerySchemas.Rules());
+
+await BigQueryHelper.EnsureTableExistsAsync(
+    bigQueryClient,
+    "logins",
+    BigQuerySchemas.Logins());
+
+await BigQueryHelper.EnsureTableExistsAsync(
+    bigQueryClient,
+    "employees",
+    BigQuerySchemas.Employees());
+
+// TEMP:
+return;
 
 // Parse Site IDs
 var csvPath = Path.Combine(AppContext.BaseDirectory, "Swipeclock-Sites.csv");
@@ -16,6 +40,8 @@ if (siteIds.Count == 0)
 }
 
 DateTimeOffset snapshotTime = DateTimeOffset.UtcNow;
+
+using var client = new HttpClient();
 
 // NOTE: API calls to get Swipeclock accruals, bulletins, payroll activities return a 404 error
 // NOTE: Schedules returns all blanks

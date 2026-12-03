@@ -16,6 +16,7 @@ public class Employee : SwipeClockSiteRecordBase
     public string? Phone { get; set; }
     public string? Email { get; set; }
     public string? StartDate { get; set; }
+    public string? EndDate { get; set; }
     public bool ExportBlock { get; set; }
     public bool WebClockEnabled { get; set; }
     public bool EnforceSchedule { get; set; }
