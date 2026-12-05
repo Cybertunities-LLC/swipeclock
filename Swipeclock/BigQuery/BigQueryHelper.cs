@@ -1,6 +1,9 @@
 using Google.Apis.Auth.OAuth2;
 using Google.Cloud.BigQuery.V2;
 using Google.Apis.Bigquery.v2.Data;
+using System.Text.Json;
+using Google.Cloud.BigQuery.V2;
+using System.Linq;
 
 public static class BigQueryHelper
 {
@@ -50,5 +53,50 @@ public static class BigQueryHelper
             $"Table ready: {ProjectId}.{DatasetId}.{tableId}");
 
         return table;
+    }
+
+
+    public static async Task UploadBatchAsync<T>(
+        BigQueryClient client,
+        string tableId,
+        IEnumerable<T> records)
+    {
+        // Serialize each record as an individual JSON row.
+        var jsonRows = records
+            .Select(record => JsonSerializer.Serialize(record))
+            .ToList();
+
+        // Avoid submitting an empty BigQuery load job.
+        if (jsonRows.Count == 0)
+        {
+            Console.WriteLine($"No records to upload to {tableId}.");
+            return;
+        }
+
+        var table = await client.GetTableAsync(
+            DatasetId,
+            tableId);
+
+        var options = new UploadJsonOptions
+        {
+            WriteDisposition = WriteDisposition.WriteAppend,
+            MaxBadRecords = 0,
+            AllowUnknownFields = false
+        };
+
+        // Submit the batch load job.
+        var job = await table.UploadJsonAsync(
+            jsonRows,
+            options);
+
+        // Wait for BigQuery to finish processing the data.
+        job = await job.PollUntilCompletedAsync();
+
+        // Throw an exception if the load job failed.
+        job.ThrowOnAnyError();
+
+        Console.WriteLine(
+            $"Successfully uploaded {jsonRows.Count:N0} " +
+            $"records to {tableId}.");
     }
 }

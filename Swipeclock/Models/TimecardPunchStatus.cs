@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Swipeclock.Models;
 
 public class ApiResponseTimecardPunchStatus : ApiResponseBase
@@ -38,6 +39,7 @@ public class TimecardPunchFinalization
 
 public class TimecardPunchEmployee : SwipeClockSiteRecordBase
 {
-    // Employee fields can be added when we have
-    // a response containing populated Employees.
+    [System.Text.Json.Serialization.JsonExtensionData]
+    public Dictionary<string, JsonElement> AdditionalData
+    { get; set; } = new();
 }

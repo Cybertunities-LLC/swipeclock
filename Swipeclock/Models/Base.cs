@@ -112,8 +112,13 @@ public abstract class ApiResponsePaged<TItem> : ApiResponseBase
             item.SiteId = siteId;
     }
     
-    public virtual void SetSnapshotAtUtc(DateTimeOffset timestamp)
+    public override void SetSnapshotAtUtc(DateTimeOffset timestamp)
     {
-        SnapshotAtUtc = timestamp;
+        base.SetSnapshotAtUtc(timestamp);
+
+        foreach (var item in Results)
+        {
+            item.SnapshotAtUtc = timestamp;
+        }
     }
 }

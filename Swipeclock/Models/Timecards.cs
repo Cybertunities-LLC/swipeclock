@@ -1,3 +1,4 @@
+
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Swipeclock.Models;
@@ -12,21 +13,34 @@ public class ApiResponseTimecards : ApiResponseBase
     public string? PayPeriodPrevBeginDate { get; set; }
     public string? PayPeriodNextBeginDate { get; set; }
 
-    public List<string> PunchInOutTypes { get; set; } = new();
+    public Dictionary<string, TimecardClockPrompt> ClockPrompts
+        { get; set; } = new();
 
-    public Dictionary<string, TimecardClockPrompt> ClockPromptsG { get; set; } = new();
+    public List<string> PunchInOutTypes
+        { get; set; } = new();
 
-    public Dictionary<string, TimecardPunchCategory> PunchCategories { get; set; } = new();
+    public Dictionary<string, TimecardClockPrompt> ClockPromptsG
+        { get; set; } = new();
+
+    public Dictionary<string, TimecardPunchCategory> PunchCategories
+        { get; set; } = new();
 
     public bool IntelligentClock { get; set; }
 
-    public List<Timecard> TimeCards { get; set; } = new();
+    public List<Timecard> TimeCards
+        { get; set; } = new();
 
     public string? SignatureText { get; set; }
 
-    public List<TimecardField> TimeCardFields { get; set; } = new();
+    public List<TimecardField> TimeCardFields
+        { get; set; } = new();
 
-    public List<string> UserPermissions { get; set; } = new();
+    public List<string> UserPermissions
+        { get; set; } = new();
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 
     public override void SetSiteId(string siteId)
     {
@@ -46,26 +60,44 @@ public class ApiResponseTimecards : ApiResponseBase
 }
 
 
+// =============================================================
+// TIMECARD
+// =============================================================
+
 public class Timecard : SwipeClockSiteRecordBase
 {
     public TimecardEmployee? Employee { get; set; }
     public TimecardApprovals? Approvals { get; set; }
     public TimecardSummary? Summary { get; set; }
 
-    public List<TimecardDay> Dates { get; set; } = new();
+    public List<TimecardDay> Dates
+        { get; set; } = new();
 
-    public List<TimecardNotification> Notifications { get; set; } = new();
+    public List<TimecardNotification> Notifications
+        { get; set; } = new();
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// EMPLOYEE
+// =============================================================
 
 public class TimecardEmployee
 {
-    public List<string> ClockNumbers { get; set; } = new();
+    public List<string> ClockNumbers
+        { get; set; } = new();
 
     public TimecardEmployeeVariables? Variables { get; set; }
 
-    [JsonPropertyName("siteNumber")] public long SiteNumber { get; set; }
+    [JsonPropertyName("siteNumber")]
+    public long SiteNumber { get; set; }
 
     public bool EnforceSchedule { get; set; }
+
     public long UniqueID { get; set; }
     public long RevisionID { get; set; }
 
@@ -87,34 +119,73 @@ public class TimecardEmployee
 
     public bool EssRuleEditingRights { get; set; }
 
-    public bool TimeCardApprovalRuleEmployeesApprovalRights { get; set; }
+    public bool TimeCardApprovalRuleEmployeesApprovalRights
+        { get; set; }
 
-    public string? TimeCardApprovalRuleEmployeeEditsAfterApproval { get; set; }
+    public string? TimeCardApprovalRuleEmployeeEditsAfterApproval
+        { get; set; }
 
     public TimecardNoteOptions? NoteOptions { get; set; }
 
     public double PunchJoinSpan { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// EMPLOYEE VARIABLES
+// =============================================================
 
 public class TimecardEmployeeVariables
 {
-    public List<JsonElement> Items { get; set; } = new();
+    public List<JsonElement> Items
+        { get; set; } = new();
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// NOTE OPTIONS
+// =============================================================
 
 public class TimecardNoteOptions
 {
     public bool View { get; set; }
     public bool Edit { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
 
+
+// =============================================================
+// APPROVALS
+// =============================================================
 
 public class TimecardApprovals
 {
     public TimecardApprovalStatus? Status { get; set; }
+
     public string? Hash { get; set; }
     public string? ApprovalSet { get; set; }
     public string? IssuableApprovalKind { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// APPROVAL STATUS
+// =============================================================
 
 public class TimecardApprovalStatus
 {
@@ -134,7 +205,16 @@ public class TimecardApprovalStatus
     public bool ManagementApprovalValid { get; set; }
     public bool ManagementApprovalLacking { get; set; }
     public bool ManagementApprovalWasInvalidated { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// TIMECARD DAY
+// =============================================================
 
 public class TimecardDay
 {
@@ -144,9 +224,11 @@ public class TimecardDay
 
     public JsonElement? DatedNote { get; set; }
 
-    [JsonPropertyName("approvalDesc")] public string? ApprovalDesc { get; set; }
+    [JsonPropertyName("approvalDesc")]
+    public string? ApprovalDesc { get; set; }
 
-    [JsonPropertyName("softLocked")] public bool SoftLocked { get; set; }
+    [JsonPropertyName("softLocked")]
+    public bool SoftLocked { get; set; }
 
     public TimecardDate? Date { get; set; }
     public TimecardDate? PayPeriodBeginDate { get; set; }
@@ -156,20 +238,43 @@ public class TimecardDay
     public bool IsFromFinal { get; set; }
     public bool IsSoftLocked { get; set; }
 
-    public List<JsonElement> Lines { get; set; } = new();
-    public List<JsonElement> Categories { get; set; } = new();
+    public List<JsonElement> Lines
+        { get; set; } = new();
+
+    public List<JsonElement> Categories
+        { get; set; } = new();
 
     public TimecardLinesTotal? LinesTotal { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// DATE
+// =============================================================
 
 public class TimecardDate
 {
     public int Year { get; set; }
     public int Month { get; set; }
     public int Day { get; set; }
+
     public string? Value { get; set; }
+
     public int DayOfWeek { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// DAILY LINE TOTALS
+// =============================================================
 
 public class TimecardLinesTotal
 {
@@ -179,16 +284,37 @@ public class TimecardLinesTotal
     public long OT2Seconds { get; set; }
     public long UnpaidSeconds { get; set; }
     public long BreakSeconds { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// TIMECARD SUMMARY
+// =============================================================
 
 public class TimecardSummary
 {
-    public JsonElement? CategoryLaborPromptGrouping { get; set; }
+    public JsonElement? CategoryLaborPromptGrouping
+        { get; set; }
 
-    public List<JsonElement> Lines { get; set; } = new();
-    public List<JsonElement> Categories { get; set; } = new();
+    public List<JsonElement> Lines
+        { get; set; } = new();
+
+    public List<JsonElement> Categories
+        { get; set; } = new();
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
 
+
+// =============================================================
+// NOTIFICATIONS
+// =============================================================
 
 public class TimecardNotification
 {
@@ -196,21 +322,40 @@ public class TimecardNotification
     public string? StartDate { get; set; }
     public string? EndDate { get; set; }
 
-    public double Seconds { get; set; }
-    public double? NotConsideredOtInSeconds { get; set; }
+    public decimal? Seconds { get; set; }
+    public decimal? NotConsideredOtInSeconds { get; set; }
 
     public string? Message { get; set; }
     public string? ShortMessage { get; set; }
     public string? Subject { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// TIMECARD FIELD
+// =============================================================
 
 public class TimecardField
 {
     public string? VariableName { get; set; }
+
     public bool PermissionToSee { get; set; }
     public bool PermissionToEdit { get; set; }
     public bool IsPayColumn { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// CLOCK PROMPT
+// =============================================================
 
 public class TimecardClockPrompt
 {
@@ -220,7 +365,8 @@ public class TimecardClockPrompt
     public string? Name { get; set; }
     public string? Assignment { get; set; }
 
-    public List<string> List { get; set; } = new();
+    public List<string> List
+        { get; set; } = new();
 
     public int LengthMinimum { get; set; }
     public int LengthMaximum { get; set; }
@@ -231,17 +377,29 @@ public class TimecardClockPrompt
 
     public string? DataType { get; set; }
     public string? DataCollectionMode { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// PUNCH CATEGORY
+// =============================================================
 
 public class TimecardPunchCategory
 {
     public bool Accruable { get; set; }
 
-    [JsonPropertyName("_baseCategory")] public string? BaseCategory { get; set; }
+    [JsonPropertyName("_baseCategory")]
+    public string? BaseCategory { get; set; }
 
-    [JsonPropertyName("_ot1Name")] public string? OT1Name { get; set; }
+    [JsonPropertyName("_ot1Name")]
+    public string? OT1Name { get; set; }
 
-    [JsonPropertyName("_ot2Name")] public string? OT2Name { get; set; }
+    [JsonPropertyName("_ot2Name")]
+    public string? OT2Name { get; set; }
 
     public bool IsRegular { get; set; }
     public int OTEligible { get; set; }
@@ -252,19 +410,31 @@ public class TimecardPunchCategory
     public bool SelectableTimes { get; set; }
 
     public int SortKey { get; set; }
+
     public bool TimeOffRequestable { get; set; }
     public string? UnpaidName { get; set; }
     public bool UserSelectable { get; set; }
 
     [JsonPropertyName("m_BaseCategoryLong")]
     public string? BaseCategoryLong { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// SITE TIME ZONE
+// =============================================================
 
 public class TimecardSiteTimeZone
 {
     public string? TimeZoneID { get; set; }
+
     public bool Popular { get; set; }
     public bool HasDST { get; set; }
+
     public JsonElement? TimeZoneInfo { get; set; }
 
     public string? AbbreviationNow { get; set; }
@@ -272,18 +442,37 @@ public class TimecardSiteTimeZone
     public double OffsetHours { get; set; }
     public string? FriendlyTimeZone { get; set; }
     public string? Now { get; set; }
+
     public TimecardDate? Today { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }
+
+
+// =============================================================
+// LOCALIZATION INFORMATION
+// =============================================================
 
 public class TimecardLocalizationInfo
 {
     public int CurrencyDecimalPlaces { get; set; }
+
     public string? CurrencySymbol { get; set; }
+
     public bool DayBeforeMonth { get; set; }
+
     public string? DecimalPoint { get; set; }
     public string? ThousandsSeparator { get; set; }
+
     public int TimeUnits { get; set; }
+
     public bool RoundSecondsToTimeUnitSetting { get; set; }
     public bool Use24HourTime { get; set; }
     public bool YearBeforeDate { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData
+        { get; set; }
 }

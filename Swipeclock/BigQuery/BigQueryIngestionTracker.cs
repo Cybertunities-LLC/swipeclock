@@ -1,0 +1,51 @@
+using Google.Cloud.BigQuery.V2;
+
+public static class BigQueryIngestionTracker
+{
+    public static async Task RecordStatusAsync(
+        BigQueryClient client,
+        Guid runId,
+        string siteId,
+        DateTimeOffset snapshotTime,
+        DateTimeOffset startedAt,
+        string status,
+        DateTimeOffset? completedAt = null,
+        string? failedEndpoint = null,
+        string? errorMessage = null,
+        long? recordsUploaded = null)
+    {
+        var record = new
+        {
+            RunId = runId.ToString("D"),
+
+            SiteId = siteId,
+
+            SnapshotAtUtc =
+                BigQueryDataConverter.ToTimestamp(snapshotTime),
+
+            StartedAtUtc =
+                BigQueryDataConverter.ToTimestamp(startedAt),
+
+            CompletedAtUtc = completedAt.HasValue
+                ? BigQueryDataConverter.ToTimestamp(completedAt)
+                : null,
+
+            Status = status,
+
+            FailedEndpoint = failedEndpoint,
+
+            ErrorMessage = errorMessage,
+
+            RecordsUploaded = recordsUploaded,
+
+            DurationSeconds = completedAt.HasValue
+                ? (completedAt.Value - startedAt).TotalSeconds
+                : (double?)null
+        };
+
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "ingestion_runs",
+            new[] { record });
+    }
+}

@@ -1,3 +1,4 @@
+
 using Google.Apis.Bigquery.v2.Data;
 using Google.Cloud.BigQuery.V2;
 
@@ -20,6 +21,11 @@ public static class BigQuerySchemas
         };
     }
 
+
+    // =========================================================
+    // GROUPS
+    // =========================================================
+
     public static TableSchema Groups()
     {
         var schema = CreateBaseSchema();
@@ -32,6 +38,10 @@ public static class BigQuerySchemas
         return schema.Build();
     }
 
+
+    // =========================================================
+    // RULES
+    // =========================================================
 
     public static TableSchema Rules()
     {
@@ -49,6 +59,10 @@ public static class BigQuerySchemas
         return schema.Build();
     }
 
+
+    // =========================================================
+    // LOGINS
+    // =========================================================
 
     public static TableSchema Logins()
     {
@@ -69,6 +83,10 @@ public static class BigQuerySchemas
         return schema.Build();
     }
 
+
+    // =========================================================
+    // EMPLOYEES
+    // =========================================================
 
     public static TableSchema Employees()
     {
@@ -103,7 +121,10 @@ public static class BigQuerySchemas
         // Identifiers - repeated nested records
         var identifierSchema = new TableSchemaBuilder
         {
-            { nameof(EmployeeIdentifier.Id), BigQueryDbType.String }
+            {
+                nameof(EmployeeIdentifier.Id),
+                BigQueryDbType.String
+            }
         };
 
         schema.Add(
@@ -114,8 +135,14 @@ public static class BigQuerySchemas
         // LoginInfo - single nested record
         var loginInfoSchema = new TableSchemaBuilder
         {
-            { nameof(EmployeeLoginInfo.LoginGuid), BigQueryDbType.String },
-            { nameof(EmployeeLoginInfo.UnifiedLoginEnabled), BigQueryDbType.Bool }
+            {
+                nameof(EmployeeLoginInfo.LoginGuid),
+                BigQueryDbType.String
+            },
+            {
+                nameof(EmployeeLoginInfo.UnifiedLoginEnabled),
+                BigQueryDbType.Bool
+            }
         };
 
         schema.Add(
@@ -126,8 +153,14 @@ public static class BigQuerySchemas
         // States - repeated nested records
         var stateSchema = new TableSchemaBuilder
         {
-            { nameof(EmployeeState.EffectiveDate), BigQueryDbType.Date },
-            { nameof(EmployeeState.Variables), BigQueryDbType.Json }
+            {
+                nameof(EmployeeState.EffectiveDate),
+                BigQueryDbType.Date
+            },
+            {
+                nameof(EmployeeState.Variables),
+                BigQueryDbType.Json
+            }
         };
 
         schema.Add(
@@ -136,5 +169,317 @@ public static class BigQuerySchemas
             BigQueryFieldMode.Repeated);
 
         return schema.Build();
+    }
+
+
+    // =========================================================
+    // TIMECARDS - EXPANDED SCHEMA
+    // =========================================================
+
+    public static TableSchema Timecards()
+    {
+        var schema = CreateBaseSchema();
+
+        // -----------------------------------------------------
+        // EXISTING EMPLOYEE IDENTIFIERS
+        // -----------------------------------------------------
+
+        schema.Add("EmployeeUniqueId", BigQueryDbType.Int64);
+        schema.Add("EmployeeCode", BigQueryDbType.String);
+
+        // -----------------------------------------------------
+        // EXISTING PAY PERIOD INFORMATION
+        // -----------------------------------------------------
+
+        schema.Add("PayPeriodBeginDate", BigQueryDbType.Date);
+        schema.Add("PayPeriodEndDate", BigQueryDbType.Date);
+
+        // -----------------------------------------------------
+        // EXISTING JSON COLUMNS
+        // -----------------------------------------------------
+
+        schema.Add(nameof(Timecard.Employee), BigQueryDbType.Json);
+        schema.Add(nameof(Timecard.Approvals), BigQueryDbType.Json);
+        schema.Add(nameof(Timecard.Summary), BigQueryDbType.Json);
+        schema.Add(nameof(Timecard.Dates), BigQueryDbType.Json);
+        schema.Add(nameof(Timecard.Notifications), BigQueryDbType.Json);
+
+        // -----------------------------------------------------
+        // EXPANDED EMPLOYEE INFORMATION
+        // -----------------------------------------------------
+
+        schema.Add("EmployeeFirstName", BigQueryDbType.String);
+        schema.Add("EmployeeMiddleName", BigQueryDbType.String);
+        schema.Add("EmployeeLastName", BigQueryDbType.String);
+
+        schema.Add("EmployeeRevisionId", BigQueryDbType.Int64);
+
+        schema.Add("EmployeeDesignation", BigQueryDbType.String);
+
+        schema.Add("EmployeeStartDate", BigQueryDbType.Date);
+        schema.Add("EmployeeEndDate", BigQueryDbType.Date);
+
+        schema.Add("EmployeeSupervisor", BigQueryDbType.String);
+
+        schema.Add("EmployeeEnforceSchedule", BigQueryDbType.Bool);
+        schema.Add("EmployeeWebClockEnabled", BigQueryDbType.Bool);
+
+        schema.Add(
+            "EmployeeClockNumbers",
+            BigQueryDbType.String,
+            BigQueryFieldMode.Repeated);
+
+        // -----------------------------------------------------
+        // EMPLOYEE APPROVAL STATUS
+        // -----------------------------------------------------
+
+        schema.Add("EmployeeApprovalLacking", BigQueryDbType.Bool);
+        schema.Add("EmployeeApprovalValid", BigQueryDbType.Bool);
+        schema.Add("EmployeeApprovalWasInvalidated", BigQueryDbType.Bool);
+        schema.Add("EmployeeApprovalsEnabled", BigQueryDbType.Bool);
+
+        // -----------------------------------------------------
+        // SUPERVISOR APPROVAL STATUS
+        // -----------------------------------------------------
+
+        schema.Add("SupervisorApprovalLacking", BigQueryDbType.Bool);
+        schema.Add("SupervisorApprovalValid", BigQueryDbType.Bool);
+        schema.Add("SupervisorApprovalWasInvalidated", BigQueryDbType.Bool);
+        schema.Add("SupervisorApprovalsEnabled", BigQueryDbType.Bool);
+        schema.Add("SupervisorCanApproveTimeCard", BigQueryDbType.Bool);
+
+        // -----------------------------------------------------
+        // MANAGEMENT APPROVAL STATUS
+        // -----------------------------------------------------
+
+        schema.Add("ManagementApprovalLacking", BigQueryDbType.Bool);
+        schema.Add("ManagementApprovalValid", BigQueryDbType.Bool);
+        schema.Add("ManagementApprovalWasInvalidated", BigQueryDbType.Bool);
+        schema.Add("ManagementApprovalsEnabled", BigQueryDbType.Bool);
+
+        // -----------------------------------------------------
+        // ADDITIONAL APPROVAL INFORMATION
+        // -----------------------------------------------------
+
+        schema.Add("IssuableApprovalKind", BigQueryDbType.String);
+        schema.Add("ApprovalHash", BigQueryDbType.String);
+
+        // -----------------------------------------------------
+        // CALCULATED PAY PERIOD TOTALS
+        // -----------------------------------------------------
+
+        schema.Add("TotalSeconds", BigQueryDbType.Int64);
+        schema.Add("NonOTSeconds", BigQueryDbType.Int64);
+        schema.Add("OT1Seconds", BigQueryDbType.Int64);
+        schema.Add("OT2Seconds", BigQueryDbType.Int64);
+        schema.Add("BreakSeconds", BigQueryDbType.Int64);
+        schema.Add("UnpaidSeconds", BigQueryDbType.Int64);
+
+        // -----------------------------------------------------
+        // COLLECTION COUNTS
+        // -----------------------------------------------------
+
+        schema.Add("DayCount", BigQueryDbType.Int64);
+        schema.Add("LineCount", BigQueryDbType.Int64);
+        schema.Add("NotificationCount", BigQueryDbType.Int64);
+
+        // -----------------------------------------------------
+        // UNRECOGNIZED API PROPERTIES
+        // -----------------------------------------------------
+
+        schema.Add(
+            nameof(Timecard.AdditionalData),
+            BigQueryDbType.Json);
+
+        return schema.Build();
+    }
+
+
+    // =========================================================
+    // TIMECARD PUNCH STATUS
+    // =========================================================
+
+    public static TableSchema TimecardPunchStatus()
+    {
+        var schema = CreateBaseSchema();
+
+        schema.Add(
+            nameof(ApiResponseTimecardPunchStatus.Site),
+            BigQueryDbType.Int64);
+
+        schema.Add("PayPeriodBeginDate", BigQueryDbType.Date);
+        schema.Add("PayPeriodEndDate", BigQueryDbType.Date);
+        schema.Add("LastFinalizationDate", BigQueryDbType.Date);
+
+        schema.Add(
+            nameof(ApiResponseTimecardPunchStatus.Employees),
+            BigQueryDbType.Json);
+
+        return schema.Build();
+    }
+
+
+    // =========================================================
+    // TIMECARD SUMMARY
+    // =========================================================
+
+    public static TableSchema TimecardSummary()
+    {
+        var schema = CreateBaseSchema();
+
+        // Employee identifiers
+        schema.Add("EmployeeUniqueId", BigQueryDbType.Int64);
+        schema.Add("EmployeeCode", BigQueryDbType.String);
+
+        // Pay period
+        schema.Add("PayPeriodBeginDate", BigQueryDbType.Date);
+        schema.Add("PayPeriodEndDate", BigQueryDbType.Date);
+        schema.Add("IsFinalized", BigQueryDbType.Bool);
+
+        // Summary counts
+        schema.Add(
+            nameof(TimecardSummaryRecord.MissCount),
+            BigQueryDbType.Int64);
+
+        schema.Add(
+            nameof(TimecardSummaryRecord.EditCount),
+            BigQueryDbType.Int64);
+
+        schema.Add(
+            nameof(TimecardSummaryRecord.AlertCount),
+            BigQueryDbType.Int64);
+
+        schema.Add(
+            nameof(TimecardSummaryRecord.LineCount),
+            BigQueryDbType.Int64);
+
+        schema.Add(
+            nameof(TimecardSummaryRecord.IsClockedInNow),
+            BigQueryDbType.Bool);
+
+        // Nested information
+        schema.Add(
+            nameof(TimecardSummaryRecord.Employee),
+            BigQueryDbType.Json);
+
+        schema.Add(
+            nameof(TimecardSummaryRecord.Approvals),
+            BigQueryDbType.Json);
+
+        schema.Add(
+            nameof(TimecardSummaryRecord.Summary),
+            BigQueryDbType.Json);
+
+        return schema.Build();
+    }
+
+
+    // =========================================================
+    // TIMEOFF REQUESTS
+    // =========================================================
+
+    public static TableSchema TimeoffRequests()
+    {
+        var schema = CreateBaseSchema();
+
+        schema.Add(
+            nameof(TimeoffRequest.AdditionalData),
+            BigQueryDbType.Json);
+
+        return schema.Build();
+    }
+
+
+    // =========================================================
+    // TIMEOFF REQUEST CATEGORIES
+    // =========================================================
+
+    public static TableSchema TimeoffRequestCategories()
+    {
+        var schema = CreateBaseSchema();
+
+        schema.Add(
+            "Category",
+            BigQueryDbType.String,
+            BigQueryFieldMode.Required);
+
+        return schema.Build();
+    }
+
+
+    // =========================================================
+    // API RESPONSE METADATA
+    // =========================================================
+
+    public static TableSchema ApiResponseMetadata()
+    {
+        var schema = CreateBaseSchema();
+
+        schema.Add(
+            "Endpoint",
+            BigQueryDbType.String,
+            BigQueryFieldMode.Required);
+
+        schema.Add("RecordCount", BigQueryDbType.Int64);
+        schema.Add("Metadata", BigQueryDbType.Json);
+
+        return schema.Build();
+    }
+
+
+    // =========================================================
+    // INGESTION RUNS
+    // =========================================================
+
+    public static TableSchema IngestionRuns()
+    {
+        return new TableSchemaBuilder
+        {
+            {
+                "RunId",
+                BigQueryDbType.String,
+                BigQueryFieldMode.Required
+            },
+            {
+                "SiteId",
+                BigQueryDbType.String,
+                BigQueryFieldMode.Required
+            },
+            {
+                "SnapshotAtUtc",
+                BigQueryDbType.Timestamp,
+                BigQueryFieldMode.Required
+            },
+            {
+                "StartedAtUtc",
+                BigQueryDbType.Timestamp,
+                BigQueryFieldMode.Required
+            },
+            {
+                "CompletedAtUtc",
+                BigQueryDbType.Timestamp
+            },
+            {
+                "Status",
+                BigQueryDbType.String,
+                BigQueryFieldMode.Required
+            },
+            {
+                "FailedEndpoint",
+                BigQueryDbType.String
+            },
+            {
+                "ErrorMessage",
+                BigQueryDbType.String
+            },
+            {
+                "RecordsUploaded",
+                BigQueryDbType.Int64
+            },
+            {
+                "DurationSeconds",
+                BigQueryDbType.Float64
+            }
+        }.Build();
     }
 }
