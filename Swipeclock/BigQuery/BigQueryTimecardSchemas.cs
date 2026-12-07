@@ -1,4 +1,3 @@
-
 using Google.Apis.Bigquery.v2.Data;
 using Google.Cloud.BigQuery.V2;
 
@@ -12,11 +11,25 @@ public static class BigQueryTimecardSchemas
     {
         return new TableSchemaBuilder
         {
-            { "SiteId", BigQueryDbType.String,
-                BigQueryFieldMode.Required },
+            {
+                "SiteId", BigQueryDbType.String,
+                BigQueryFieldMode.Required
+            },
 
-            { "SnapshotAtUtc", BigQueryDbType.Timestamp,
-                BigQueryFieldMode.Required },
+            {
+                "SnapshotAtUtc", BigQueryDbType.Timestamp,
+                BigQueryFieldMode.Required
+            },
+
+            {
+                "RunId", BigQueryDbType.String,
+                BigQueryFieldMode.Nullable
+            },
+
+            {
+                "CapturedAtUtc", BigQueryDbType.Timestamp,
+                BigQueryFieldMode.Nullable
+            },
 
             { "EmployeeUniqueId", BigQueryDbType.Int64 },
             { "EmployeeCode", BigQueryDbType.String },
@@ -24,6 +37,44 @@ public static class BigQueryTimecardSchemas
             { "PayPeriodBeginDate", BigQueryDbType.Date },
             { "PayPeriodEndDate", BigQueryDbType.Date }
         };
+    }
+
+
+    // =========================================================
+    // COMMON VARIABLE SCHEMA
+    // =========================================================
+
+    private static TableSchemaBuilder CreateVariableSchema()
+    {
+        var schema = CreateBaseSchema();
+
+        schema.Add("WorkDate", BigQueryDbType.Date);
+
+        schema.Add("LineIndex", BigQueryDbType.Int64);
+        schema.Add("LineEditReference", BigQueryDbType.Int64);
+
+        return schema;
+    }
+
+
+    // =========================================================
+    // COMMON VARIABLE VALUE FIELDS
+    // =========================================================
+
+    private static void AddVariableValueFields(
+        TableSchemaBuilder schema)
+    {
+        schema.Add("VariableIndex", BigQueryDbType.Int64);
+
+        schema.Add("VariableName", BigQueryDbType.String);
+        schema.Add("VariableType", BigQueryDbType.String);
+        schema.Add("VariableValue", BigQueryDbType.String);
+
+        schema.Add("VariableNumericValue", BigQueryDbType.Numeric);
+        schema.Add("VariableBooleanValue", BigQueryDbType.Bool);
+
+        // Preserve the complete original variable.
+        schema.Add("RawVariable", BigQueryDbType.Json);
     }
 
 
@@ -166,6 +217,11 @@ public static class BigQueryTimecardSchemas
         schema.Add("EditEventCount", BigQueryDbType.Int64);
         schema.Add("AlertCount", BigQueryDbType.Int64);
 
+        // Expanded variable fields
+        schema.Add("VariableEditsCount", BigQueryDbType.Int64);
+        schema.Add("VariableSeconds", BigQueryDbType.Int64);
+        schema.Add("VariableCount", BigQueryDbType.Int64);
+
         // Preserve complex structures
         schema.Add("Variables", BigQueryDbType.Json);
         schema.Add("InPunchEvent", BigQueryDbType.Json);
@@ -179,6 +235,20 @@ public static class BigQueryTimecardSchemas
 
         // Preserve the entire original line
         schema.Add("RawLine", BigQueryDbType.Json);
+
+        return schema.Build();
+    }
+
+
+    // =========================================================
+    // TIMECARD LINE VARIABLES
+    // =========================================================
+
+    public static TableSchema TimecardLineVariables()
+    {
+        var schema = CreateVariableSchema();
+
+        AddVariableValueFields(schema);
 
         return schema.Build();
     }
@@ -218,6 +288,24 @@ public static class BigQueryTimecardSchemas
 
         // Preserve complete edit event
         schema.Add("RawEditEvent", BigQueryDbType.Json);
+
+        return schema.Build();
+    }
+
+
+    // =========================================================
+    // TIMECARD LINE EDIT VARIABLES
+    // =========================================================
+
+    public static TableSchema TimecardLineEditVariables()
+    {
+        var schema = CreateVariableSchema();
+
+        // Identify the parent edit event
+        schema.Add("EditEventIndex", BigQueryDbType.Int64);
+        schema.Add("RecordNumber", BigQueryDbType.Int64);
+
+        AddVariableValueFields(schema);
 
         return schema.Build();
     }

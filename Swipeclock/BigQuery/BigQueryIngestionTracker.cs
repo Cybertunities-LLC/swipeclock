@@ -1,3 +1,4 @@
+
 using Google.Cloud.BigQuery.V2;
 
 public static class BigQueryIngestionTracker
@@ -12,8 +13,16 @@ public static class BigQueryIngestionTracker
         DateTimeOffset? completedAt = null,
         string? failedEndpoint = null,
         string? errorMessage = null,
-        long? recordsUploaded = null)
+        long? recordsUploaded = null,
+        int siteAttemptNumber = 1,
+        DateTimeOffset? capturedAtUtc = null,
+        bool? recoveryRequired = null,
+        string? recoveryReason = null,
+        int? tablesCompleted = null,
+        int? tablesExpected = null)
     {
+        DateTimeOffset updatedAt = DateTimeOffset.UtcNow;
+
         var record = new
         {
             RunId = runId.ToString("D"),
@@ -40,7 +49,28 @@ public static class BigQueryIngestionTracker
 
             DurationSeconds = completedAt.HasValue
                 ? (completedAt.Value - startedAt).TotalSeconds
-                : (double?)null
+                : (double?)null,
+
+            // =============================================
+            // MIGRATION RECOVERY AND ATTEMPT TRACKING
+            // =============================================
+
+            SiteAttemptNumber = siteAttemptNumber,
+
+            CapturedAtUtc = capturedAtUtc.HasValue
+                ? BigQueryDataConverter.ToTimestamp(capturedAtUtc)
+                : null,
+
+            UpdatedAtUtc =
+                BigQueryDataConverter.ToTimestamp(updatedAt),
+
+            RecoveryRequired = recoveryRequired,
+
+            RecoveryReason = recoveryReason,
+
+            TablesCompleted = tablesCompleted,
+
+            TablesExpected = tablesExpected
         };
 
         await BigQueryHelper.UploadBatchAsync(

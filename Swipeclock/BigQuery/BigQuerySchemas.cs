@@ -1,4 +1,3 @@
-
 using Google.Apis.Bigquery.v2.Data;
 using Google.Cloud.BigQuery.V2;
 
@@ -17,6 +16,16 @@ public static class BigQuerySchemas
                 "SnapshotAtUtc",
                 BigQueryDbType.Timestamp,
                 BigQueryFieldMode.Required
+            },
+            {
+                "RunId",
+                BigQueryDbType.String,
+                BigQueryFieldMode.Nullable
+            },
+            {
+                "CapturedAtUtc",
+                BigQueryDbType.Timestamp,
+                BigQueryFieldMode.Nullable
             }
         };
     }
@@ -431,6 +440,7 @@ public static class BigQuerySchemas
     // INGESTION RUNS
     // =========================================================
 
+
     public static TableSchema IngestionRuns()
     {
         return new TableSchemaBuilder
@@ -479,6 +489,39 @@ public static class BigQuerySchemas
             {
                 "DurationSeconds",
                 BigQueryDbType.Float64
+            },
+
+            // =====================================================
+            // MIGRATION RECOVERY AND ATTEMPT TRACKING
+            // =====================================================
+
+            {
+                "SiteAttemptNumber",
+                BigQueryDbType.Int64
+            },
+            {
+                "CapturedAtUtc",
+                BigQueryDbType.Timestamp
+            },
+            {
+                "UpdatedAtUtc",
+                BigQueryDbType.Timestamp
+            },
+            {
+                "RecoveryRequired",
+                BigQueryDbType.Bool
+            },
+            {
+                "RecoveryReason",
+                BigQueryDbType.String
+            },
+            {
+                "TablesCompleted",
+                BigQueryDbType.Int64
+            },
+            {
+                "TablesExpected",
+                BigQueryDbType.Int64
             }
         }.Build();
     }

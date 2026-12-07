@@ -1,7 +1,13 @@
+
 using Google.Cloud.BigQuery.V2;
+using System.Collections.Generic;
 
 public static class BigQueryUploader
 {
+    // =========================================================
+    // GROUPS
+    // =========================================================
+
     public static async Task UploadGroupsAsync(
         BigQueryClient client,
         Groups response)
@@ -11,6 +17,11 @@ public static class BigQueryUploader
             "groups",
             BigQueryRecordMapper.MapGroups(response.Results));
     }
+
+
+    // =========================================================
+    // RULES
+    // =========================================================
 
     public static async Task UploadRulesAsync(
         BigQueryClient client,
@@ -22,6 +33,11 @@ public static class BigQueryUploader
             BigQueryRecordMapper.MapRules(response.Results));
     }
 
+
+    // =========================================================
+    // LOGINS
+    // =========================================================
+
     public static async Task UploadLoginsAsync(
         BigQueryClient client,
         ApiResponseLogins response)
@@ -31,6 +47,11 @@ public static class BigQueryUploader
             "logins",
             BigQueryRecordMapper.MapLogins(response.Results));
     }
+
+
+    // =========================================================
+    // EMPLOYEES
+    // =========================================================
 
     public static async Task UploadEmployeesAsync(
         BigQueryClient client,
@@ -42,6 +63,11 @@ public static class BigQueryUploader
             BigQueryRecordMapper.MapEmployees(response.Results));
     }
 
+
+    // =========================================================
+    // TIMECARDS
+    // =========================================================
+
     public static async Task UploadTimecardsAsync(
         BigQueryClient client,
         ApiResponseTimecards response)
@@ -52,6 +78,139 @@ public static class BigQueryUploader
             BigQueryRecordMapper.MapTimecards(response));
     }
 
+
+    // =========================================================
+    // TIMECARD DATES
+    // =========================================================
+
+    public static async Task UploadTimecardDatesAsync(
+        BigQueryClient client,
+        ApiResponseTimecards response)
+    {
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "timecard_dates",
+            BigQueryTimecardRecordMapper
+                .MapTimecardDates(response));
+    }
+
+
+    // =========================================================
+    // TIMECARD LINES
+    // =========================================================
+
+    public static async Task UploadTimecardLinesAsync(
+        BigQueryClient client,
+        ApiResponseTimecards response)
+    {
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "timecard_lines",
+            BigQueryTimecardRecordMapper
+                .MapTimecardLines(response));
+    }
+
+
+    // =========================================================
+    // TIMECARD LINE VARIABLES
+    // =========================================================
+
+    public static async Task UploadTimecardLineVariablesAsync(
+        BigQueryClient client,
+        ApiResponseTimecards response)
+    {
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "timecard_line_variables",
+            BigQueryTimecardVariableMapper
+                .MapTimecardLineVariables(response));
+    }
+
+
+    // =========================================================
+    // TIMECARD LINE EDITS
+    // =========================================================
+
+    public static async Task UploadTimecardLineEditsAsync(
+        BigQueryClient client,
+        ApiResponseTimecards response)
+    {
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "timecard_line_edits",
+            BigQueryTimecardRecordMapper
+                .MapTimecardLineEdits(response));
+    }
+
+
+    // =========================================================
+    // TIMECARD LINE EDIT VARIABLES
+    // =========================================================
+
+    public static async Task UploadTimecardLineEditVariablesAsync(
+        BigQueryClient client,
+        ApiResponseTimecards response)
+    {
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "timecard_line_edit_variables",
+            BigQueryTimecardVariableMapper
+                .MapTimecardLineEditVariables(response));
+    }
+
+
+    // =========================================================
+    // TIMECARD SUMMARY CATEGORIES
+    // =========================================================
+
+    public static async Task UploadTimecardSummaryCategoriesAsync(
+        BigQueryClient client,
+        ApiResponseTimecards response)
+    {
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "timecard_summary_categories",
+            BigQueryTimecardRecordMapper
+                .MapTimecardSummaryCategories(response));
+    }
+
+
+    // =========================================================
+    // TIMECARD NOTIFICATIONS
+    // =========================================================
+
+    public static async Task UploadTimecardNotificationsAsync(
+        BigQueryClient client,
+        ApiResponseTimecards response)
+    {
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "timecard_notifications",
+            BigQueryTimecardRecordMapper
+                .MapTimecardNotifications(response));
+    }
+
+
+    // =========================================================
+    // TIMECARD APPROVALS
+    // =========================================================
+
+    public static async Task UploadTimecardApprovalsAsync(
+        BigQueryClient client,
+        ApiResponseTimecards response)
+    {
+        await BigQueryHelper.UploadBatchAsync(
+            client,
+            "timecard_approvals",
+            BigQueryTimecardApprovalMapper
+                .MapTimecardApprovals(response));
+    }
+
+
+    // =========================================================
+    // TIMECARD PUNCH STATUS
+    // =========================================================
+
     public static async Task UploadTimecardPunchStatusAsync(
         BigQueryClient client,
         ApiResponseTimecardPunchStatus response)
@@ -59,8 +218,14 @@ public static class BigQueryUploader
         await BigQueryHelper.UploadBatchAsync(
             client,
             "timecard_punch_status",
-            BigQueryRecordMapper.MapTimecardPunchStatus(response));
+            BigQueryRecordMapper
+                .MapTimecardPunchStatus(response));
     }
+
+
+    // =========================================================
+    // TIMECARD SUMMARY
+    // =========================================================
 
     public static async Task UploadTimecardSummaryAsync(
         BigQueryClient client,
@@ -72,6 +237,11 @@ public static class BigQueryUploader
             BigQueryRecordMapper.MapTimecardSummary(response));
     }
 
+
+    // =========================================================
+    // TIMEOFF REQUESTS
+    // =========================================================
+
     public static async Task UploadTimeoffRequestsAsync(
         BigQueryClient client,
         ApiResponseTimeoffRequests response)
@@ -79,8 +249,14 @@ public static class BigQueryUploader
         await BigQueryHelper.UploadBatchAsync(
             client,
             "timeoff_requests",
-            BigQueryRecordMapper.MapTimeoffRequests(response.Results));
+            BigQueryRecordMapper
+                .MapTimeoffRequests(response.Results));
     }
+
+
+    // =========================================================
+    // TIMEOFF REQUEST CATEGORIES
+    // =========================================================
 
     public static async Task UploadTimeoffRequestCategoriesAsync(
         BigQueryClient client,
@@ -89,9 +265,14 @@ public static class BigQueryUploader
         await BigQueryHelper.UploadBatchAsync(
             client,
             "timeoff_request_categories",
-            BigQueryRecordMapper.MapTimeoffRequestCategories(response));
+            BigQueryRecordMapper
+                .MapTimeoffRequestCategories(response));
     }
 
+
+    // =========================================================
+    // API RESPONSE METADATA
+    // =========================================================
 
     public static async Task UploadMetadataAsync(
         BigQueryClient client,
@@ -103,6 +284,10 @@ public static class BigQueryUploader
             records);
     }
 
+
+    // =========================================================
+    // COLLECT API RESPONSE METADATA
+    // =========================================================
 
     public static IEnumerable<object> CollectMetadata(
         Groups groups,
@@ -146,7 +331,7 @@ public static class BigQueryUploader
 
             BigQueryRecordMapper.MapPagedResponseMetadata(
                 timeoffRequests,
-                "timeoffRequests"),
+                "timeoffrequests"),
 
             BigQueryRecordMapper.MapApiResponseMetadata(
                 categories,

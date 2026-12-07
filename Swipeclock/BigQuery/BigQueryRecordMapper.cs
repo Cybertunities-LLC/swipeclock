@@ -25,6 +25,7 @@ public static class BigQueryRecordMapper
         });
     }
 
+
     // =========================================================
     // RULES
     // =========================================================
@@ -55,6 +56,7 @@ public static class BigQueryRecordMapper
         });
     }
 
+
     // =========================================================
     // LOGINS
     // =========================================================
@@ -84,6 +86,7 @@ public static class BigQueryRecordMapper
             login.HasLinkedEmployee
         });
     }
+
 
     // =========================================================
     // EMPLOYEES
@@ -157,45 +160,244 @@ public static class BigQueryRecordMapper
         });
     }
 
+
     // =========================================================
-    // TIMECARDS
+    // TIMECARDS - EXPANDED MAPPING
     // =========================================================
 
     public static IEnumerable<object> MapTimecards(
         ApiResponseTimecards response)
     {
-        return response.TimeCards.Select(timecard => new
+        return response.TimeCards.Select(timecard =>
         {
-            timecard.SiteId,
+            var employee = timecard.Employee;
+            var approvals = timecard.Approvals;
+            var approvalStatus = approvals?.Status;
 
-            SnapshotAtUtc = BigQueryDataConverter.ToTimestamp(
-                timecard.SnapshotAtUtc),
+            var days = timecard.Dates;
+            var notifications = timecard.Notifications;
 
-            EmployeeUniqueId = timecard.Employee?.UniqueID,
-            EmployeeCode = timecard.Employee?.EmployeeCode,
+            // Calculate totals only when every daily record
+            // contains a LinesTotal object.
+            bool hasCompleteDailyTotals =
+                days != null &&
+                days.Count > 0 &&
+                days.All(day => day?.LinesTotal != null);
 
-            PayPeriodBeginDate = BigQueryDataConverter.ToDate(
-                response.PayPeriodBeginDate),
+            long? totalSeconds = null;
+            long? nonOTSeconds = null;
+            long? ot1Seconds = null;
+            long? ot2Seconds = null;
+            long? breakSeconds = null;
+            long? unpaidSeconds = null;
 
-            PayPeriodEndDate = BigQueryDataConverter.ToDate(
-                response.PayPeriodEndDate),
+            if (hasCompleteDailyTotals)
+            {
+                totalSeconds = days!.Sum(
+                    day => day.LinesTotal!.Seconds);
 
-            Employee = BigQueryDataConverter.ToJson(
-                timecard.Employee),
+                nonOTSeconds = days.Sum(
+                    day => day.LinesTotal!.NonOTSeconds);
 
-            Approvals = BigQueryDataConverter.ToJson(
-                timecard.Approvals),
+                ot1Seconds = days.Sum(
+                    day => day.LinesTotal!.OT1Seconds);
 
-            Summary = BigQueryDataConverter.ToJson(
-                timecard.Summary),
+                ot2Seconds = days.Sum(
+                    day => day.LinesTotal!.OT2Seconds);
 
-            Dates = BigQueryDataConverter.ToJson(
-                timecard.Dates),
+                breakSeconds = days.Sum(
+                    day => day.LinesTotal!.BreakSeconds);
 
-            Notifications = BigQueryDataConverter.ToJson(
-                timecard.Notifications)
+                unpaidSeconds = days.Sum(
+                    day => day.LinesTotal!.UnpaidSeconds);
+            }
+
+            // Calculate collection counts.
+            long? dayCount = days?.Count;
+
+            long? lineCount = null;
+
+            if (days != null &&
+                days.All(day => day?.Lines != null))
+            {
+                lineCount = days.Sum(
+                    day => (long)day.Lines.Count);
+            }
+
+            long? notificationCount = notifications?.Count;
+
+            return new
+            {
+                // ---------------------------------------------
+                // EXISTING SITE AND SNAPSHOT IDENTIFIERS
+                // ---------------------------------------------
+
+                timecard.SiteId,
+
+                SnapshotAtUtc =
+                    BigQueryDataConverter.ToTimestamp(
+                        timecard.SnapshotAtUtc),
+
+                // ---------------------------------------------
+                // EXISTING EMPLOYEE IDENTIFIERS
+                // ---------------------------------------------
+
+                EmployeeUniqueId = employee?.UniqueID,
+                EmployeeCode = employee?.EmployeeCode,
+
+                // ---------------------------------------------
+                // EXISTING PAY PERIOD INFORMATION
+                // ---------------------------------------------
+
+                PayPeriodBeginDate =
+                    BigQueryDataConverter.ToDate(
+                        response.PayPeriodBeginDate),
+
+                PayPeriodEndDate =
+                    BigQueryDataConverter.ToDate(
+                        response.PayPeriodEndDate),
+
+                // ---------------------------------------------
+                // EXISTING JSON COLUMNS
+                // ---------------------------------------------
+
+                Employee = BigQueryDataConverter.ToJson(
+                    timecard.Employee),
+
+                Approvals = BigQueryDataConverter.ToJson(
+                    timecard.Approvals),
+
+                Summary = BigQueryDataConverter.ToJson(
+                    timecard.Summary),
+
+                Dates = BigQueryDataConverter.ToJson(
+                    timecard.Dates),
+
+                Notifications = BigQueryDataConverter.ToJson(
+                    timecard.Notifications),
+
+                // ---------------------------------------------
+                // EXPANDED EMPLOYEE INFORMATION
+                // ---------------------------------------------
+
+                EmployeeFirstName = employee?.FirstName,
+                EmployeeMiddleName = employee?.MiddleName,
+                EmployeeLastName = employee?.LastName,
+
+                EmployeeRevisionId = employee?.RevisionID,
+
+                EmployeeDesignation = employee?.Designation,
+
+                EmployeeStartDate =
+                    BigQueryDataConverter.ToTimecardDate(
+                        employee?.StartDate),
+
+                EmployeeEndDate =
+                    BigQueryDataConverter.ToTimecardDate(
+                        employee?.EndDate),
+
+                EmployeeSupervisor = employee?.Supervisor,
+
+                EmployeeEnforceSchedule =
+                    employee?.EnforceSchedule,
+
+                EmployeeWebClockEnabled =
+                    employee?.WebClockEnabled,
+
+                EmployeeClockNumbers =
+                    employee?.ClockNumbers?.ToArray()
+                    ?? Array.Empty<string>(),
+
+                // ---------------------------------------------
+                // EMPLOYEE APPROVAL STATUS
+                // ---------------------------------------------
+
+                EmployeeApprovalLacking =
+                    approvalStatus?.EmployeeApprovalLacking,
+
+                EmployeeApprovalValid =
+                    approvalStatus?.EmployeeApprovalValid,
+
+                EmployeeApprovalWasInvalidated =
+                    approvalStatus?.EmployeeApprovalWasInvalidated,
+
+                EmployeeApprovalsEnabled =
+                    approvalStatus?.EmployeeApprovalsEnabled,
+
+                // ---------------------------------------------
+                // SUPERVISOR APPROVAL STATUS
+                // ---------------------------------------------
+
+                SupervisorApprovalLacking =
+                    approvalStatus?.SupervisorApprovalLacking,
+
+                SupervisorApprovalValid =
+                    approvalStatus?.SupervisorApprovalValid,
+
+                SupervisorApprovalWasInvalidated =
+                    approvalStatus?.SupervisorApprovalWasInvalidated,
+
+                SupervisorApprovalsEnabled =
+                    approvalStatus?.SupervisorApprovalsEnabled,
+
+                SupervisorCanApproveTimeCard =
+                    approvalStatus?.SupervisorCanApproveTimeCard,
+
+                // ---------------------------------------------
+                // MANAGEMENT APPROVAL STATUS
+                // ---------------------------------------------
+
+                ManagementApprovalLacking =
+                    approvalStatus?.ManagementApprovalLacking,
+
+                ManagementApprovalValid =
+                    approvalStatus?.ManagementApprovalValid,
+
+                ManagementApprovalWasInvalidated =
+                    approvalStatus?.ManagementApprovalWasInvalidated,
+
+                ManagementApprovalsEnabled =
+                    approvalStatus?.ManagementApprovalsEnabled,
+
+                // ---------------------------------------------
+                // ADDITIONAL APPROVAL INFORMATION
+                // ---------------------------------------------
+
+                IssuableApprovalKind =
+                    approvals?.IssuableApprovalKind,
+
+                ApprovalHash = approvals?.Hash,
+
+                // ---------------------------------------------
+                // CALCULATED PAY PERIOD TOTALS
+                // ---------------------------------------------
+
+                TotalSeconds = totalSeconds,
+                NonOTSeconds = nonOTSeconds,
+                OT1Seconds = ot1Seconds,
+                OT2Seconds = ot2Seconds,
+                BreakSeconds = breakSeconds,
+                UnpaidSeconds = unpaidSeconds,
+
+                // ---------------------------------------------
+                // COLLECTION COUNTS
+                // ---------------------------------------------
+
+                DayCount = dayCount,
+                LineCount = lineCount,
+                NotificationCount = notificationCount,
+
+                // ---------------------------------------------
+                // UNRECOGNIZED API PROPERTIES
+                // ---------------------------------------------
+
+                AdditionalData =
+                    BigQueryDataConverter.ToJson(
+                        timecard.AdditionalData)
+            };
         });
     }
+
 
     // =========================================================
     // TIMECARD PUNCH STATUS
@@ -229,6 +431,7 @@ public static class BigQueryRecordMapper
             }
         };
     }
+
 
     // =========================================================
     // TIMECARD SUMMARY
@@ -272,6 +475,7 @@ public static class BigQueryRecordMapper
         });
     }
 
+
     // =========================================================
     // TIMEOFF REQUESTS
     // =========================================================
@@ -291,6 +495,7 @@ public static class BigQueryRecordMapper
         });
     }
 
+
     // =========================================================
     // TIMEOFF REQUEST CATEGORIES
     // =========================================================
@@ -308,6 +513,7 @@ public static class BigQueryRecordMapper
             Category = category
         });
     }
+
 
     // =========================================================
     // GENERIC API RESPONSE METADATA
@@ -333,6 +539,7 @@ public static class BigQueryRecordMapper
         };
     }
 
+
     // =========================================================
     // PAGINATED RESPONSE METADATA
     // =========================================================
@@ -355,6 +562,7 @@ public static class BigQueryRecordMapper
                 response.ResultCount
             });
     }
+
 
     // =========================================================
     // TIMECARDS RESPONSE METADATA
@@ -379,13 +587,19 @@ public static class BigQueryRecordMapper
 
                 response.PunchInOutTypes,
                 response.ClockPrompts,
+                response.ClockPromptsG,
                 response.PunchCategories,
                 response.IntelligentClock,
                 response.SignatureText,
                 response.TimeCardFields,
-                response.UserPermissions
+                response.UserPermissions,
+
+                AdditionalData =
+                    BigQueryDataConverter.ToJson(
+                        response.AdditionalData)
             });
     }
+
 
     // =========================================================
     // TIMECARD SUMMARY RESPONSE METADATA
@@ -408,6 +622,7 @@ public static class BigQueryRecordMapper
                 response.Counts
             });
     }
+
 
     // =========================================================
     // TIMECARD PUNCH STATUS RESPONSE METADATA
