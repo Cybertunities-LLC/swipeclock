@@ -1,4 +1,3 @@
-
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -452,6 +451,67 @@ public static class BigQueryDataConverter
         }
 
         return ToTimestamp(timestamp);
+    }
+
+
+// =========================================================
+// SWIPECLOCK EXPLICIT UTC FIELD EXTRACTION
+// =========================================================
+
+    public static string? GetSwipeclockUtcTimestamp(
+        JsonElement? element,
+        string propertyName)
+    {
+        string? value = GetString(element, propertyName);
+
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        string text = value.Trim();
+
+        // If an explicit timezone is present, use the
+        // existing strict timestamp converter.
+        if (Regex.IsMatch(
+                text,
+                @"(?:Z|[+-]\d{2}:\d{2})$",
+                RegexOptions.IgnoreCase |
+                RegexOptions.CultureInvariant))
+        {
+            return ToNullableTimestamp(text);
+        }
+
+        // Accept timezone-less values only for fields
+        // explicitly designated as UTC.
+        string[] acceptedFormats =
+        {
+            "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm",
+            "yyyy-MM-dd HH:mm:ss.FFFFFFF",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd HH:mm"
+        };
+
+        if (!DateTime.TryParseExact(
+                text,
+                acceptedFormats,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out DateTime dateTime))
+        {
+            throw new FormatException(
+                $"Invalid Swipeclock UTC timestamp. " +
+                $"Field: {propertyName}. Value: '{text}'.");
+        }
+
+        // The source field explicitly represents UTC.
+        // Never use the workstation's local timezone.
+        DateTime utcDateTime = DateTime.SpecifyKind(
+            dateTime,
+            DateTimeKind.Utc);
+
+        return ToTimestamp(
+            new DateTimeOffset(utcDateTime));
     }
 
 

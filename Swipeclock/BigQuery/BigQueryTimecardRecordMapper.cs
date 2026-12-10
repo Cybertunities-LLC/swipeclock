@@ -254,16 +254,16 @@ public static class BigQueryTimecardRecordMapper
                     // -----------------------------------------
 
                     record["InUTC"] =
-                        GetTimestamp(line, "InUTC");
+                        GetSwipeclockUtcTimestamp(line, "InUTC");
 
                     record["OutUTC"] =
-                        GetTimestamp(line, "OutUTC");
+                        GetSwipeclockUtcTimestamp(line, "OutUTC");
 
                     record["InUTCNotRounded"] =
-                        GetTimestamp(line, "inUTCNotRounded");
+                        GetSwipeclockUtcTimestamp(line, "inUTCNotRounded");
 
                     record["OutUTCNotRounded"] =
-                        GetTimestamp(line, "outUTCNotRounded");
+                        GetSwipeclockUtcTimestamp(line, "outUTCNotRounded");
 
                     // -----------------------------------------
                     // SCHEDULED TIMESTAMPS
@@ -500,7 +500,7 @@ public static class BigQueryTimecardRecordMapper
 
                         // Audit information
                         record["SavedUTC"] =
-                            GetTimestamp(edit, "SavedUTC");
+                            GetSwipeclockUtcTimestamp(edit, "SavedUTC");
 
                         record["SavedBy"] =
                             GetString(edit, "SavedBy");

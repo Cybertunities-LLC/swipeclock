@@ -8,14 +8,29 @@ public class ApiResponseTimecardSummary : ApiResponseBase
 
     public List<string> PunchInOutTypes { get; set; } = new();
 
-    public Dictionary<string, TimecardPunchCategory> PunchCategories
-    { get; set; } = new();
+    public Dictionary<string, TimecardPunchCategory> PunchCategories { get; set; } = new();
 
-    public List<TimecardSummaryRecord> TimeCards
-    { get; set; } = new();
+    public List<TimecardSummaryRecord> TimeCards { get; set; } = new();
 
     public TimecardSummaryTotals? Totals { get; set; }
     public TimecardSummaryCounts? Counts { get; set; }
+
+
+// Pagination metadata
+    public int? TotalCount { get; set; }
+
+    public int? TotalPages { get; set; }
+
+    public int? ResultCount { get; set; }
+
+    public string? NextPageLink { get; set; }
+
+    public string? PrevPageLink { get; set; }
+
+// Preserve additional API response fields.
+    [System.Text.Json.Serialization.JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData { get; set; }
+
 
     public override void SetSiteId(string siteId)
     {
@@ -56,11 +71,9 @@ public class TimecardSummaryApprovals
 
 public class TimecardSummaryDetails
 {
-    public Dictionary<string, JsonElement> NumericPrompts
-    { get; set; } = new();
+    public Dictionary<string, JsonElement> NumericPrompts { get; set; } = new();
 
-    public List<JsonElement> Categories
-    { get; set; } = new();
+    public List<JsonElement> Categories { get; set; } = new();
 }
 
 public class TimecardSummaryPayPeriod
@@ -75,23 +88,17 @@ public class TimecardSummaryPayPeriod
 
 public class TimecardSummaryTotals
 {
-    public Dictionary<string, double> Regular
-    { get; set; } = new();
+    public Dictionary<string, double> Regular { get; set; } = new();
 
-    public Dictionary<string, double> Other
-    { get; set; } = new();
+    public Dictionary<string, double> Other { get; set; } = new();
 
-    public Dictionary<string, double> Amount
-    { get; set; } = new();
+    public Dictionary<string, double> Amount { get; set; } = new();
 
-    public Dictionary<string, double> Overtime
-    { get; set; } = new();
+    public Dictionary<string, double> Overtime { get; set; } = new();
 
-    public Dictionary<string, double> TimeOff
-    { get; set; } = new();
+    public Dictionary<string, double> TimeOff { get; set; } = new();
 
-    public Dictionary<string, double> NumericPrompts
-    { get; set; } = new();
+    public Dictionary<string, double> NumericPrompts { get; set; } = new();
 }
 
 public class TimecardSummaryCounts

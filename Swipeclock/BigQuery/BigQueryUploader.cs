@@ -294,13 +294,16 @@ public static class BigQueryUploader
         ApiResponseRules rules,
         ApiResponseLogins logins,
         ApiResponseBaseEmployee employees,
-        ApiResponseTimecards timecards,
+        IReadOnlyList<ApiResponseTimecards> timecardPeriods,
         ApiResponseTimecardPunchStatus punchStatus,
-        ApiResponseTimecardSummary summary,
+        IReadOnlyList<ApiResponseTimecardSummary> summaryPeriods,
         ApiResponseTimeoffRequests timeoffRequests,
         ApiResponseTimeoffRequestCategories categories)
     {
-        return new object[]
+        ArgumentNullException.ThrowIfNull(timecardPeriods);
+        ArgumentNullException.ThrowIfNull(summaryPeriods);
+
+        var records = new List<object>
         {
             BigQueryRecordMapper.MapApiResponseMetadata(
                 groups,
@@ -320,14 +323,8 @@ public static class BigQueryUploader
                 employees,
                 "employees"),
 
-            BigQueryRecordMapper.MapTimecardsMetadata(
-                timecards),
-
             BigQueryRecordMapper.MapTimecardPunchStatusMetadata(
                 punchStatus),
-
-            BigQueryRecordMapper.MapTimecardSummaryMetadata(
-                summary),
 
             BigQueryRecordMapper.MapPagedResponseMetadata(
                 timeoffRequests,
@@ -338,5 +335,31 @@ public static class BigQueryUploader
                 "timeoffrequests/categories",
                 categories.Results.Count)
         };
+
+
+        // =====================================================
+        // HISTORICAL TIMECARD METADATA
+        // =====================================================
+
+        foreach (var period in timecardPeriods)
+        {
+            records.Add(
+                BigQueryRecordMapper.MapTimecardsMetadata(
+                    period));
+        }
+
+
+        // =====================================================
+        // HISTORICAL TIMECARD SUMMARY METADATA
+        // =====================================================
+
+        foreach (var period in summaryPeriods)
+        {
+            records.Add(
+                BigQueryRecordMapper.MapTimecardSummaryMetadata(
+                    period));
+        }
+
+        return records.AsReadOnly();
     }
 }

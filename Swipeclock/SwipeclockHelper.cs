@@ -1,4 +1,3 @@
-
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -8,6 +7,8 @@ using System.Net.Http.Headers;
 using System.Threading.Tasks;
 using Swipeclock;
 using Swipeclock.Models;
+using System.Threading;
+using System.Diagnostics;
 
 public class SwipeclockHelper
 {
@@ -25,6 +26,160 @@ public class SwipeclockHelper
     private const int MAX_ATTEMPTS = 4;
     private const int INITIAL_RETRY_DELAY_SECONDS = 2;
     private const int MAX_RETRY_DELAY_SECONDS = 60;
+
+
+// =========================================================
+// GLOBAL API CONCURRENCY AND TIMEOUT CONFIGURATION
+// =========================================================
+
+    private static SemaphoreSlim apiSemaphore = new(4, 4);
+
+    public static int MaxConcurrentApiRequests { get; private set; } = 4;
+
+    public static TimeSpan ApiRequestTimeout { get; private set; } =
+        TimeSpan.FromSeconds(60);
+
+    public static void ConfigureApiRequests(
+        int maxConcurrentRequests,
+        TimeSpan requestTimeout)
+    {
+        if (maxConcurrentRequests < 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxConcurrentRequests));
+        }
+
+        if (requestTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(requestTimeout));
+        }
+
+        // Call only during initialization, before any API requests.
+        var previousSemaphore = apiSemaphore;
+
+        apiSemaphore = new SemaphoreSlim(
+            maxConcurrentRequests,
+            maxConcurrentRequests);
+
+        previousSemaphore.Dispose();
+
+        MaxConcurrentApiRequests = maxConcurrentRequests;
+        ApiRequestTimeout = requestTimeout;
+
+        client.Timeout = requestTimeout;
+        getClient.Timeout = requestTimeout;
+
+        Console.WriteLine(
+            $"Maximum concurrent Swipeclock API requests: " +
+            $"{MaxConcurrentApiRequests}");
+
+        Console.WriteLine(
+            $"Swipeclock API request timeout: " +
+            $"{ApiRequestTimeout.TotalSeconds:N0} seconds");
+    }
+
+
+// =========================================================
+// SHARED API RATE-LIMIT COOLDOWN
+// =========================================================
+
+    private static readonly object apiCooldownLock = new();
+
+    private static DateTimeOffset apiCooldownUntilUtc =
+        DateTimeOffset.MinValue;
+
+    private static long totalApiAttempts;
+    private static long totalApiRetries;
+    private static long totalApiRateLimits;
+    private static long totalApiTimeouts;
+
+    public static long TotalApiAttempts =>
+        Interlocked.Read(ref totalApiAttempts);
+
+    public static long TotalApiRetries =>
+        Interlocked.Read(ref totalApiRetries);
+
+    public static long TotalApiRateLimits =>
+        Interlocked.Read(ref totalApiRateLimits);
+
+    public static long TotalApiTimeouts =>
+        Interlocked.Read(ref totalApiTimeouts);
+
+
+    private static void ExtendApiCooldown(TimeSpan delay)
+    {
+        if (delay <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        DateTimeOffset proposedCooldown =
+            DateTimeOffset.UtcNow.Add(delay);
+
+        bool cooldownExtended = false;
+
+        lock (apiCooldownLock)
+        {
+            if (proposedCooldown > apiCooldownUntilUtc)
+            {
+                apiCooldownUntilUtc = proposedCooldown;
+                cooldownExtended = true;
+            }
+        }
+
+        if (cooldownExtended)
+        {
+            Console.WriteLine(
+                $"Swipeclock global API cooldown extended " +
+                $"until {proposedCooldown:O}.");
+        }
+    }
+
+
+    private static TimeSpan GetRemainingApiCooldown()
+    {
+        lock (apiCooldownLock)
+        {
+            TimeSpan remaining =
+                apiCooldownUntilUtc - DateTimeOffset.UtcNow;
+
+            return remaining > TimeSpan.Zero
+                ? remaining
+                : TimeSpan.Zero;
+        }
+    }
+
+
+    private static async Task AcquireApiPermitAsync()
+    {
+        while (true)
+        {
+            TimeSpan remaining = GetRemainingApiCooldown();
+
+            if (remaining > TimeSpan.Zero)
+            {
+                await Task.Delay(
+                    remaining > TimeSpan.FromSeconds(30)
+                        ? TimeSpan.FromSeconds(30)
+                        : remaining);
+
+                continue;
+            }
+
+            await apiSemaphore.WaitAsync();
+
+            // Recheck after acquiring the permit because another
+            // request may have established a cooldown while we waited.
+            if (GetRemainingApiCooldown() == TimeSpan.Zero)
+            {
+                return;
+            }
+
+            apiSemaphore.Release();
+        }
+    }
+
 
     // =========================================================
     // DETERMINE WHETHER HTTP STATUS IS RETRYABLE
@@ -84,6 +239,7 @@ public class SwipeclockHelper
     // CENTRALIZED HTTP GET WITH AUTOMATIC RETRIES
     // =========================================================
 
+
     private static async Task<string> ExecuteGetWithRetryAsync(
         Uri requestUri,
         string token,
@@ -93,9 +249,14 @@ public class SwipeclockHelper
         {
             TimeSpan retryDelay;
 
+            await AcquireApiPermitAsync();
+
+            Interlocked.Increment(ref totalApiAttempts);
+
+            var stopwatch = Stopwatch.StartNew();
+
             try
             {
-                // Create a new request for every attempt.
                 using var request = new HttpRequestMessage(
                     HttpMethod.Get,
                     requestUri);
@@ -123,47 +284,104 @@ public class SwipeclockHelper
                 }
 
                 Console.Error.WriteLine(
-                    "Swipeclock API request failed.");
-
-                Console.Error.WriteLine(
-                    $"URL: {requestUri.GetLeftPart(UriPartial.Path)}");
-
-                Console.Error.WriteLine(
-                    $"HTTP Status: {(int)response.StatusCode}");
-
-                Console.Error.WriteLine(
+                    $"Swipeclock API request failed. " +
+                    $"URL: {requestUri.AbsolutePath} | " +
+                    $"HTTP: {(int)response.StatusCode} | " +
                     $"Attempt: {attempt}/{MAX_ATTEMPTS}");
+
+                retryDelay = GetRetryDelay(
+                    attempt,
+                    response.Headers.RetryAfter);
+
+
+                // =============================================
+                // HANDLE RATE LIMITING GLOBALLY
+                // =============================================
+
+                if (response.StatusCode ==
+                    HttpStatusCode.TooManyRequests)
+                {
+                    Interlocked.Increment(
+                        ref totalApiRateLimits);
+
+                    TimeSpan cooldown =
+                        retryDelay > TimeSpan.FromSeconds(2)
+                            ? retryDelay
+                            : TimeSpan.FromSeconds(2);
+
+                    ExtendApiCooldown(cooldown);
+                }
+                else if (
+                    response.StatusCode ==
+                    HttpStatusCode.ServiceUnavailable &&
+                    response.Headers.RetryAfter != null)
+                {
+                    ExtendApiCooldown(retryDelay);
+                }
+
+
+                // =============================================
+                // PERMANENT ERRORS OR EXHAUSTED RETRIES
+                // =============================================
 
                 if (!IsRetryableStatusCode(response.StatusCode) ||
                     attempt == MAX_ATTEMPTS)
                 {
                     response.EnsureSuccessStatusCode();
                 }
-
-                retryDelay = GetRetryDelay(
-                    attempt,
-                    response.Headers.RetryAfter);
             }
             catch (HttpRequestException ex)
                 when (ex.StatusCode == null &&
                       attempt < MAX_ATTEMPTS)
             {
                 Console.Error.WriteLine(
-                    $"Network error: {ex.Message}");
+                    $"Swipeclock network error: " +
+                    $"{requestUri.AbsolutePath} | " +
+                    $"{ex.Message}");
 
                 retryDelay = GetRetryDelay(attempt);
             }
-            catch (TaskCanceledException)
-                when (attempt < MAX_ATTEMPTS)
+            catch (OperationCanceledException ex)
             {
+                Interlocked.Increment(ref totalApiTimeouts);
+
                 Console.Error.WriteLine(
-                    "Swipeclock API request timed out.");
+                    $"Swipeclock API request timed out. " +
+                    $"URL: {requestUri.AbsolutePath} | " +
+                    $"Attempt: {attempt}/{MAX_ATTEMPTS} | " +
+                    $"Duration: " +
+                    $"{stopwatch.Elapsed.TotalSeconds:N2}s");
+
+                if (attempt == MAX_ATTEMPTS)
+                {
+                    throw new TimeoutException(
+                        $"Swipeclock API request exhausted " +
+                        $"all {MAX_ATTEMPTS} attempts. " +
+                        $"Endpoint: {requestUri.AbsolutePath}",
+                        ex);
+                }
 
                 retryDelay = GetRetryDelay(attempt);
             }
+            finally
+            {
+                stopwatch.Stop();
+
+                apiSemaphore.Release();
+
+                Console.WriteLine(
+                    $"Swipeclock GET: " +
+                    $"{requestUri.AbsolutePath} " +
+                    $"| Attempt: {attempt}/{MAX_ATTEMPTS} " +
+                    $"| Duration: " +
+                    $"{stopwatch.Elapsed.TotalSeconds:N3}s");
+            }
+
+            Interlocked.Increment(ref totalApiRetries);
 
             Console.WriteLine(
-                $"Retrying in {retryDelay.TotalSeconds:F1} seconds " +
+                $"Retrying {requestUri.AbsolutePath} " +
+                $"in {retryDelay.TotalSeconds:F1} seconds " +
                 $"(attempt {attempt + 1}/{MAX_ATTEMPTS})...");
 
             await Task.Delay(retryDelay);
@@ -173,9 +391,9 @@ public class SwipeclockHelper
             "Unexpected termination of Swipeclock retry loop.");
     }
 
-    // =========================================================
-    // GENERIC HTTP GET
-    // =========================================================
+// =========================================================
+// GENERIC HTTP GET
+// =========================================================
 
     public static async Task<string> HttpGetAsync(
         string endpoint,
@@ -206,31 +424,50 @@ public class SwipeclockHelper
             includeIntegrationHeaders: true);
     }
 
-    // =========================================================
-    // RETRIEVE SWIPECLOCK API TOKEN
-    // =========================================================
+// =========================================================
+// RETRIEVE SWIPECLOCK API TOKEN
+// =========================================================
+
 
     public static async Task<string> GetSwipeclockApiToken(
         string siteId)
     {
-        string jwt = JwtSignature.CreateJwt(siteId);
+        await AcquireApiPermitAsync();
 
-        string token =
-            await JwtSignature.GetUserTokenAsync(client, jwt);
+        var stopwatch = Stopwatch.StartNew();
 
-        if (string.IsNullOrWhiteSpace(token))
+        try
         {
-            throw new InvalidOperationException(
-                $"Swipeclock returned an empty token " +
-                $"for site {siteId}.");
-        }
+            string jwt = JwtSignature.CreateJwt(siteId);
 
-        return token;
+            string token =
+                await JwtSignature.GetUserTokenAsync(client, jwt);
+
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                throw new InvalidOperationException(
+                    $"Swipeclock returned an empty token " +
+                    $"for site {siteId}.");
+            }
+
+            return token;
+        }
+        finally
+        {
+            stopwatch.Stop();
+
+            apiSemaphore.Release();
+
+            Console.WriteLine(
+                $"Site {siteId}: API token request duration: " +
+                $"{stopwatch.Elapsed.TotalSeconds:N3}s");
+        }
     }
 
-    // =========================================================
-    // BUILD AND VALIDATE SWIPECLOCK REQUEST URI
-    // =========================================================
+
+// =========================================================
+// BUILD AND VALIDATE SWIPECLOCK REQUEST URI
+// =========================================================
 
     private static Uri BuildRequestUri(
         string siteId,
@@ -269,9 +506,9 @@ public class SwipeclockHelper
         return requestUri;
     }
 
-    // =========================================================
-    // RETRIEVE AND DESERIALIZE API RESPONSE
-    // =========================================================
+// =========================================================
+// RETRIEVE AND DESERIALIZE API RESPONSE
+// =========================================================
 
     public static async Task<T?> GetSwipeclockApiResult<T>(
         string siteId,
@@ -313,9 +550,9 @@ public class SwipeclockHelper
         }
     }
 
-    // =========================================================
-    // RETRIEVE PAGINATED API RESULTS
-    // =========================================================
+// =========================================================
+// RETRIEVE PAGINATED API RESULTS
+// =========================================================
 
     public static async Task<TResponse>
         GetSwipeclockApiPagedResult<TResponse, TItem>(
@@ -356,7 +593,6 @@ public class SwipeclockHelper
                     token,
                     endpointMethod,
                     nextPageLink)
-
                 ?? throw new InvalidOperationException(
                     "Swipeclock returned no response.");
 
@@ -376,7 +612,6 @@ public class SwipeclockHelper
             combined.Results.AddRange(page.Results);
 
             nextPageLink = page.NextPageLink;
-
         } while (!string.IsNullOrWhiteSpace(nextPageLink));
 
         combined.ResultCount = combined.Results.Count;
@@ -396,9 +631,9 @@ public class SwipeclockHelper
         return combined;
     }
 
-    // =========================================================
-    // RETRIEVE RAW API JSON
-    // =========================================================
+// =========================================================
+// RETRIEVE RAW API JSON
+// =========================================================
 
     public static async Task<string> GetSwipeclockApiResult(
         string siteId,

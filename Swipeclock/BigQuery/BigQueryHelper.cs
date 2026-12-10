@@ -1,8 +1,10 @@
-
 using Google.Apis.Auth.OAuth2;
 using Google.Cloud.BigQuery.V2;
 using Google.Apis.Bigquery.v2.Data;
 using System.Text.Json;
+using Google.Api.Gax;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Linq;
 using System.Collections.Generic;
 
@@ -10,6 +12,49 @@ public static class BigQueryHelper
 {
     public const string ProjectId = "team-swipeclock-data";
     public const string DatasetId = "swipeclock";
+
+
+    // =========================================================
+    // JOB POLLING CONFIGURATION
+    // =========================================================
+
+    public static TimeSpan JobPollingInterval { get; set; } =
+        TimeSpan.FromMilliseconds(500);
+
+    public static TimeSpan JobPollingTimeout { get; set; } =
+        TimeSpan.FromMinutes(10);
+
+
+    // =========================================================
+    // DESTINATION TABLE CACHE
+    // =========================================================
+
+    private static readonly ConditionalWeakTable<
+            BigQueryClient,
+            ConcurrentDictionary<string, BigQueryTable>>
+        TableCache = new();
+
+    private static async Task<BigQueryTable> GetCachedTableAsync(
+        BigQueryClient client,
+        string tableId)
+    {
+        var cache = TableCache.GetValue(
+            client,
+            _ => new ConcurrentDictionary<string, BigQueryTable>(
+                StringComparer.Ordinal));
+
+        if (cache.TryGetValue(tableId, out var cachedTable))
+        {
+            return cachedTable;
+        }
+
+        var table = await client.GetTableAsync(
+            DatasetId,
+            tableId);
+
+        return cache.GetOrAdd(tableId, table);
+    }
+
 
     // =========================================================
     // CREATE AUTHENTICATED BIGQUERY CLIENT
@@ -70,6 +115,14 @@ public static class BigQueryHelper
             tableId,
             schema);
 
+        // Cache the table after all schema updates are complete.
+        var cache = TableCache.GetValue(
+            client,
+            _ => new ConcurrentDictionary<string, BigQueryTable>(
+                StringComparer.Ordinal));
+
+        cache[tableId] = table;
+
         Console.WriteLine(
             $"Table ready: {ProjectId}.{DatasetId}.{tableId}");
 
@@ -87,12 +140,12 @@ public static class BigQueryHelper
         TableSchema desiredSchema)
     {
         var existingFields = table.Resource.Schema?.Fields
-            ?? throw new InvalidOperationException(
-                $"Unable to retrieve schema for table {tableId}.");
+                             ?? throw new InvalidOperationException(
+                                 $"Unable to retrieve schema for table {tableId}.");
 
         var desiredFields = desiredSchema.Fields
-            ?? throw new InvalidOperationException(
-                $"Desired schema is empty for table {tableId}.");
+                            ?? throw new InvalidOperationException(
+                                $"Desired schema is empty for table {tableId}.");
 
         // Preserve all existing columns and their ordering.
         var mergedFields =
@@ -145,6 +198,7 @@ public static class BigQueryHelper
         }
 
         Console.WriteLine();
+
         Console.WriteLine(
             $"Updating schema for table {tableId}.");
 
@@ -265,8 +319,8 @@ public static class BigQueryHelper
     {
         string normalized =
             (type ?? string.Empty)
-                .Trim()
-                .ToUpperInvariant();
+            .Trim()
+            .ToUpperInvariant();
 
         return normalized switch
         {
@@ -294,6 +348,223 @@ public static class BigQueryHelper
 
 
     // =========================================================
+    // RETRIEVE EXISTING BIGQUERY JOB
+    // =========================================================
+
+    public static async Task<BigQueryJob?> GetExistingJobAsync(
+        BigQueryClient client,
+        string jobId,
+        string jobLocation,
+        string? jobProjectId = null)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobLocation);
+
+        string projectId = jobProjectId ?? ProjectId;
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(projectId);
+
+        var jobReference = new JobReference
+        {
+            ProjectId = projectId,
+            JobId = jobId,
+            Location = jobLocation
+        };
+
+        try
+        {
+            var job = await client.GetJobAsync(jobReference);
+
+            Console.WriteLine(
+                $"Existing BigQuery job found: {jobId}");
+
+            Console.WriteLine(
+                $"  Project: {projectId}");
+
+            Console.WriteLine(
+                $"  Location: {jobLocation}");
+
+            Console.WriteLine(
+                $"  State: {job.Resource.Status?.State}");
+
+            return job;
+        }
+        catch (Google.GoogleApiException ex)
+            when (ex.HttpStatusCode ==
+                  System.Net.HttpStatusCode.NotFound)
+        {
+            Console.WriteLine(
+                $"BigQuery job not found: {jobId}");
+
+            return null;
+        }
+    }
+
+
+    // =========================================================
+    // SUBMIT OR RETRIEVE A DETERMINISTIC LOAD JOB
+    // =========================================================
+
+    private static async Task<BigQueryJob> SubmitOrRetrieveUploadJobAsync(
+        BigQueryClient client,
+        BigQueryTable table,
+        string tableId,
+        List<string> jsonRows,
+        UploadJsonOptions options,
+        string? jobId,
+        string? jobLocation)
+    {
+        // Tracking writes and other legacy callers retain their behavior.
+        if (jobId == null)
+        {
+            return await table.UploadJsonAsync(jsonRows, options);
+        }
+
+        string location = jobLocation
+                          ?? throw new ArgumentNullException(nameof(jobLocation));
+
+        var existingJob = await GetExistingJobAsync(
+            client, jobId, location, ProjectId);
+
+        if (existingJob != null)
+        {
+            ValidateExistingUploadJob(existingJob, tableId, jobId, location);
+            Console.WriteLine($"Reusing existing load job: {jobId}");
+            return existingJob;
+        }
+
+        try
+        {
+            var submittedJob = await table.UploadJsonAsync(jsonRows, options);
+            ValidateExistingUploadJob(submittedJob, tableId, jobId, location);
+            return submittedJob;
+        }
+        catch (Google.GoogleApiException ex)
+            when (ex.HttpStatusCode == System.Net.HttpStatusCode.Conflict)
+        {
+            // Another submission may have won the race after our lookup.
+            // Never generate a replacement job ID here.
+            var recoveredJob = await GetExistingJobAsync(
+                client, jobId, location, ProjectId);
+
+            if (recoveredJob == null)
+            {
+                // Outcome remains uncertain. Preserve the original error.
+                throw;
+            }
+
+            ValidateExistingUploadJob(recoveredJob, tableId, jobId, location);
+            Console.WriteLine($"Recovered conflicting load job: {jobId}");
+            return recoveredJob;
+        }
+    }
+
+
+    // =========================================================
+    // VALIDATE THE IDENTITY AND DESTINATION OF A LOAD JOB
+    // =========================================================
+
+    private static void ValidateExistingUploadJob(
+        BigQueryJob job,
+        string tableId,
+        string jobId,
+        string jobLocation)
+    {
+        var reference = job.Resource.JobReference;
+        var load = job.Resource.Configuration?.Load;
+        var destination = load?.DestinationTable;
+
+        if (reference == null ||
+            !string.Equals(reference.ProjectId, ProjectId, StringComparison.Ordinal) ||
+            !string.Equals(reference.JobId, jobId, StringComparison.Ordinal) ||
+            !string.Equals(reference.Location, jobLocation, StringComparison.OrdinalIgnoreCase) ||
+            destination == null ||
+            !string.Equals(destination.ProjectId, ProjectId, StringComparison.Ordinal) ||
+            !string.Equals(destination.DatasetId, DatasetId, StringComparison.Ordinal) ||
+            !string.Equals(destination.TableId, tableId, StringComparison.Ordinal) ||
+            !string.Equals(load?.WriteDisposition, "WRITE_APPEND", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"BigQuery job {jobId} does not match the expected " +
+                $"append load into {ProjectId}.{DatasetId}.{tableId} " +
+                $"in location {jobLocation}.");
+        }
+    }
+
+
+// =========================================================
+// PREPARE SITE RECORDS FOR CROSS-SITE BATCHING
+// =========================================================
+
+    public static IEnumerable<System.Text.Json.Nodes.JsonObject>
+        PrepareMigrationRecords<T>(
+            string tableId,
+            string siteId,
+            IEnumerable<T> records,
+            Guid runId,
+            DateTimeOffset capturedAtUtc)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tableId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(siteId);
+        ArgumentNullException.ThrowIfNull(records);
+
+        if (runId == Guid.Empty)
+        {
+            throw new ArgumentException(
+                "RunId cannot be an empty GUID.",
+                nameof(runId));
+        }
+
+        foreach (T record in records)
+        {
+            var row = JsonSerializer.SerializeToNode(record)
+                          as System.Text.Json.Nodes.JsonObject
+                      ?? throw new InvalidOperationException(
+                          $"Expected a JSON object for table {tableId}.");
+
+            // Ensure that records cannot accidentally be
+            // assigned to the wrong site.
+            if (row["SiteId"] is not
+                    System.Text.Json.Nodes.JsonValue siteValue ||
+                !siteValue.TryGetValue<string>(
+                    out string? recordSiteId) ||
+                !string.Equals(
+                    recordSiteId,
+                    siteId,
+                    StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"SiteId mismatch while preparing records " +
+                    $"for table {tableId}, site {siteId}.");
+            }
+
+            // Do not silently overwrite migration identifiers.
+            if (row.ContainsKey("RunId") ||
+                row.ContainsKey("CapturedAtUtc"))
+            {
+                throw new InvalidOperationException(
+                    $"Migration identifiers already exist " +
+                    $"on a record for table {tableId}.");
+            }
+
+            row.Add(
+                "RunId",
+                runId.ToString("D"));
+
+            row.Add(
+                "CapturedAtUtc",
+                BigQueryDataConverter.ToTimestamp(
+                    capturedAtUtc));
+
+            yield return row;
+        }
+    }
+
+
+    // =========================================================
     // UPLOAD BATCH OF RECORDS
     // =========================================================
 
@@ -302,9 +573,16 @@ public static class BigQueryHelper
         string tableId,
         IEnumerable<T> records,
         Guid? runId = null,
-        DateTimeOffset? capturedAtUtc = null)
+        DateTimeOffset? capturedAtUtc = null,
+        string? jobId = null,
+        string? jobLocation = null)
     {
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+
+
+        // =====================================================
+        // VALIDATE MIGRATION IDENTIFIERS
+        // =====================================================
 
         // Migration identifiers must be supplied together.
         if (runId.HasValue != capturedAtUtc.HasValue)
@@ -319,25 +597,56 @@ public static class BigQueryHelper
                 "RunId cannot be an empty GUID.", nameof(runId));
         }
 
+
+        // =====================================================
+        // VALIDATE CUSTOM BIGQUERY JOB IDENTIFIERS
+        // =====================================================
+
+        if (jobId != null && string.IsNullOrWhiteSpace(jobId))
+        {
+            throw new ArgumentException(
+                "JobId cannot be empty.", nameof(jobId));
+        }
+
+        if (jobLocation != null &&
+            string.IsNullOrWhiteSpace(jobLocation))
+        {
+            throw new ArgumentException(
+                "JobLocation cannot be empty.", nameof(jobLocation));
+        }
+
+        if (jobId != null && jobLocation == null)
+        {
+            throw new ArgumentException(
+                "JobLocation must be supplied when using a custom JobId.");
+        }
+
+
+        // =====================================================
+        // SERIALIZE RECORDS
+        // =====================================================
+
         var jsonRows = new List<string>();
 
         foreach (T record in records)
         {
             // Preserve existing serialization for ingestion tracking
-            // and other callers that do not supply migration identifiers.
+            // and callers that do not supply migration identifiers.
             if (!runId.HasValue)
             {
                 jsonRows.Add(JsonSerializer.Serialize(record));
                 continue;
             }
 
-            // Enrich a new JSON object without modifying the mapper output.
+            // Enrich a new JSON object without modifying mapper output.
             var row = JsonSerializer.SerializeToNode(record)
-                as System.Text.Json.Nodes.JsonObject
-                ?? throw new InvalidOperationException(
-                    $"Expected a JSON object for table {tableId}.");
+                          as System.Text.Json.Nodes.JsonObject
+                      ?? throw new InvalidOperationException(
+                          $"Expected a JSON object for table {tableId}.");
 
-            row.Add("RunId", runId.Value.ToString("D"));
+            row.Add(
+                "RunId",
+                runId.Value.ToString("D"));
 
             row.Add(
                 "CapturedAtUtc",
@@ -346,44 +655,119 @@ public static class BigQueryHelper
             jsonRows.Add(row.ToJsonString());
         }
 
+
+        // =====================================================
+        // HANDLE EMPTY TABLES
+        // =====================================================
+
         // Avoid submitting an empty BigQuery load job.
         if (jsonRows.Count == 0)
         {
+            // A formerly nonempty upload cannot be retried as an empty one.
+            if (jobId != null &&
+                await GetExistingJobAsync(client, jobId, jobLocation!, ProjectId) != null)
+            {
+                throw new InvalidOperationException(
+                    $"Job {jobId} already exists for an empty upload. " +
+                    "Reconcile the original payload before continuing.");
+            }
+
             Console.WriteLine(
                 $"No records to upload to {tableId}.");
 
             return new BigQueryUploadResult
             {
                 TableId = tableId,
+
                 ExpectedRecordCount = 0,
+
                 UploadedRecordCount = 0,
+
                 StartedAtUtc = startedAt,
+
                 CompletedAtUtc = DateTimeOffset.UtcNow,
+
                 IsEmpty = true
             };
         }
 
-        var table = await client.GetTableAsync(
-            DatasetId,
+
+        // =====================================================
+        // RETRIEVE DESTINATION TABLE
+        // =====================================================
+
+        var table = await GetCachedTableAsync(
+            client,
             tableId);
+
+
+        // =====================================================
+        // CONFIGURE BIGQUERY LOAD JOB
+        // =====================================================
 
         var options = new UploadJsonOptions
         {
             WriteDisposition = WriteDisposition.WriteAppend,
+
             MaxBadRecords = 0,
+
             AllowUnknownFields = false
         };
 
-        // Submit the batch load job.
-        var job = await table.UploadJsonAsync(
-            jsonRows,
-            options);
+        // Assign a deterministic job ID when supplied.
+        if (jobId != null)
+        {
+            options.JobId = jobId;
 
-        // Wait for BigQuery to finish processing the data.
-        job = await job.PollUntilCompletedAsync();
+            Console.WriteLine(
+                $"Submitting custom BigQuery Job ID: {jobId}");
+        }
+
+        // Explicitly assign the BigQuery job location.
+        if (jobLocation != null)
+        {
+            options.JobLocation = jobLocation;
+        }
+
+
+        // =====================================================
+        // SUBMIT BIGQUERY LOAD JOB
+        // =====================================================
+
+        var job = await SubmitOrRetrieveUploadJobAsync(
+            client,
+            table,
+            tableId,
+            jsonRows,
+            options,
+            jobId,
+            jobLocation);
+
+
+        // =====================================================
+        // WAIT FOR JOB COMPLETION
+        // =====================================================
+
+        var pollSettings = new PollSettings(
+            Expiration.FromTimeout(JobPollingTimeout),
+            JobPollingInterval);
+
+        job = await job.PollUntilCompletedAsync(
+            pollSettings: pollSettings);
+
+
+        if (jobId != null)
+        {
+            ValidateExistingUploadJob(job, tableId, jobId, jobLocation!);
+        }
 
         // Throw an exception if the load job failed.
         job.ThrowOnAnyError();
+
+
+        // =====================================================
+        // RETRIEVE ACTUAL UPLOAD STATISTICS
+        // =====================================================
 
         long? uploadedRecordCount =
             job.Resource.Statistics?.Load?.OutputRows;
@@ -393,15 +777,28 @@ public static class BigQueryHelper
         var result = new BigQueryUploadResult
         {
             TableId = tableId,
+
             ExpectedRecordCount = jsonRows.Count,
+
             UploadedRecordCount = uploadedRecordCount,
+
             JobId = jobReference?.JobId,
+
             JobProjectId = jobReference?.ProjectId,
+
             JobLocation = jobReference?.Location,
+
             StartedAtUtc = startedAt,
+
             CompletedAtUtc = DateTimeOffset.UtcNow,
+
             IsEmpty = false
         };
+
+
+        // =====================================================
+        // LOG UPLOAD RESULTS
+        // =====================================================
 
         Console.WriteLine(
             $"Successfully uploaded " +
@@ -415,7 +812,18 @@ public static class BigQueryHelper
             $"  BigQuery Job ID: {result.JobId}");
 
         Console.WriteLine(
+            $"  BigQuery Job Project: {result.JobProjectId}");
+
+        Console.WriteLine(
+            $"  BigQuery Job Location: {result.JobLocation}");
+
+        Console.WriteLine(
             $"  Upload duration: {result.DurationSeconds:N2} seconds");
+
+
+        // =====================================================
+        // VALIDATE UPLOAD RECORD COUNTS
+        // =====================================================
 
         if (result.RecordCountsMatch == false)
         {

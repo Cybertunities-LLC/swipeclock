@@ -5,30 +5,8 @@ using Google.Cloud.BigQuery.V2;
 
 public static class BigQueryDataReset
 {
-    private static readonly string[] TableIds =
-    {
-        "groups",
-        "employees",
-        "logins",
-        "rules",
-        "timecards",
-        "timecard_dates",
-        "timecard_lines",
-        "timecard_line_variables",
-        "timecard_line_edits",
-        "timecard_line_edit_variables",
-        "timecard_summary_categories",
-        "timecard_notifications",
-        "timecard_approvals",
-        "timecard_punch_status",
-        "timecard_summary",
-        "timeoff_requests",
-        "timeoff_request_categories",
-        "api_response_metadata",
-        "ingestion_runs",
-        "migration_runs",
-        "ingestion_table_runs"
-    };
+    private static readonly IReadOnlyList<string> TableIds =
+        BigQueryTableRegistry.AllTableIds;
 
     public static async Task ClearAllDataAsync(
         BigQueryClient client)
@@ -45,7 +23,7 @@ public static class BigQueryDataReset
             $"Dataset: {BigQueryHelper.DatasetId}");
 
         Console.WriteLine(
-            $"Tables to clear: {TableIds.Length}");
+            $"Tables to clear: {TableIds.Count}");
 
         foreach (string tableId in TableIds)
         {

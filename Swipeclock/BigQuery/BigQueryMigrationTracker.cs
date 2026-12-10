@@ -86,9 +86,9 @@ public static class BigQueryMigrationTracker
             ErrorMessage = errorMessage
         };
 
-        await BigQueryHelper.UploadBatchAsync(
+        await BigQueryTrackingWriter.WriteAsync(
             client,
             "migration_runs",
-            new[] { record });
+            record);
     }
 }

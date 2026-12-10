@@ -73,9 +73,9 @@ public static class BigQueryTableIngestionTracker
             ErrorMessage = errorMessage
         };
 
-        await BigQueryHelper.UploadBatchAsync(
+        await BigQueryTrackingWriter.WriteAsync(
             client,
             "ingestion_table_runs",
-            new[] { record });
+            record);
     }
 }
