@@ -133,15 +133,16 @@ public static class BigQueryTrackingWriter
     }
 
 
-    // =========================================================
-    // VALIDATE DESTINATION TABLE
-    // =========================================================
+// =========================================================
+// VALIDATE DESTINATION TRACKING TABLE
+// =========================================================
 
     private static void ValidateTrackingTable(string tableId)
     {
         if (tableId != "migration_runs" &&
             tableId != "ingestion_runs" &&
-            tableId != "ingestion_table_runs")
+            tableId != "ingestion_table_runs" &&
+            tableId != "migration_batch_runs")
         {
             throw new ArgumentException(
                 $"Unsupported tracking table: {tableId}",

@@ -70,6 +70,38 @@ public static class BigQuerySchemas
 
 
     // =========================================================
+// INTEGRATED SCHEDULING RULES
+// =========================================================
+
+    public static TableSchema IntegratedSchedulingRules()
+    {
+        var schema = CreateBaseSchema();
+
+        // Preserve the complete scheduling configuration.
+        schema.Add("Configuration", BigQueryDbType.Json);
+
+        return schema.Build();
+    }
+
+    // =========================================================
+// OPTIONAL SWIPECLOCK API RESPONSES
+// =========================================================
+
+    public static TableSchema OptionalApiResponses()
+    {
+        var schema = CreateBaseSchema();
+
+        schema.Add("Endpoint", BigQueryDbType.String);
+        schema.Add("RequestParameters", BigQueryDbType.Json);
+        schema.Add("ResponseData", BigQueryDbType.Json);
+
+        schema.Add("PageNumber", BigQueryDbType.Int64);
+        schema.Add("RecordCount", BigQueryDbType.Int64);
+
+        return schema.Build();
+    }
+
+    // =========================================================
     // LOGINS
     // =========================================================
 

@@ -59,7 +59,13 @@ public static class SwipeclockHistoricalTimecardHelper
 
             response.SetSnapshotAtUtc(snapshotTime);
 
-
+            if (response.AdditionalData != null)
+            {
+                Console.WriteLine(
+                    $"Site {siteId}: Additional response properties: " +
+                    string.Join(", ", response.AdditionalData.Keys));
+            }
+            
 // =====================================================
 // DETECT MISSING CURRENT PAY PERIOD
 // =====================================================

@@ -226,6 +226,27 @@ public static class BigQueryTimecardSchemas
         schema.Add("Variables", BigQueryDbType.Json);
         schema.Add("InPunchEvent", BigQueryDbType.Json);
         schema.Add("OutPunchEvent", BigQueryDbType.Json);
+
+        // =========================================================
+// EXPANDED PUNCH EVENT FIELDS
+// =========================================================
+
+// Unique punch event identifiers
+        schema.Add("InPunchEventId", BigQueryDbType.String);
+        schema.Add("OutPunchEventId", BigQueryDbType.String);
+
+// Origin of each punch event
+        schema.Add("InPunchEventSource", BigQueryDbType.String);
+        schema.Add("OutPunchEventSource", BigQueryDbType.String);
+
+// Punch classifications
+        schema.Add("InPunchType", BigQueryDbType.Int64);
+        schema.Add("OutPunchType", BigQueryDbType.Int64);
+
+// Biometric flags
+        schema.Add("InPunchBioflag", BigQueryDbType.Int64);
+        schema.Add("OutPunchBioflag", BigQueryDbType.Int64);
+
         schema.Add("EditEvents", BigQueryDbType.Json);
         schema.Add("Alerts", BigQueryDbType.Json);
         schema.Add("ChangeLog", BigQueryDbType.Json);

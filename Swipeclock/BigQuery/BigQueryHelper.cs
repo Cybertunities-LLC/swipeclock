@@ -62,18 +62,12 @@ public static class BigQueryHelper
 
     public static async Task<BigQueryClient> CreateClientAsync()
     {
-        string credentialsJson =
-            await OnePasswordHelper.GetDocumentAsync(
-                "Swipeclock Migration - RMS Google API Key",
-                "Private");
-
         GoogleCredential credential =
-            CredentialFactory
-                .FromJson<ServiceAccountCredential>(credentialsJson)
-                .ToGoogleCredential();
+            await GoogleCloudCredentialHelper.GetCredentialAsync();
 
         return await BigQueryClient.CreateAsync(
-            ProjectId, credential);
+            ProjectId,
+            credential);
     }
 
 
@@ -630,13 +624,33 @@ public static class BigQueryHelper
 
         foreach (T record in records)
         {
-            // Preserve existing serialization for ingestion tracking
-            // and callers that do not supply migration identifiers.
+            // =====================================================
+            // OPTIMIZED SERIALIZATION FOR PREPARED BATCH RECORDS
+            // =====================================================
+
             if (!runId.HasValue)
             {
-                jsonRows.Add(JsonSerializer.Serialize(record));
+                // Shared migration batches already contain
+                // RunId, SiteId, CapturedAtUtc, and BatchId.
+                //
+                // Serialize JsonObject directly without creating
+                // another intermediate JSON representation.
+
+                if (record is System.Text.Json.Nodes.JsonObject jsonObject)
+                {
+                    jsonRows.Add(jsonObject.ToJsonString());
+                }
+                else
+                {
+                    // Preserve existing behavior for legacy callers
+                    // and ingestion tracking records.
+
+                    jsonRows.Add(JsonSerializer.Serialize(record));
+                }
+
                 continue;
             }
+
 
             // Enrich a new JSON object without modifying mapper output.
             var row = JsonSerializer.SerializeToNode(record)

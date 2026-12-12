@@ -10,6 +10,7 @@
     <ItemGroup>
       <PackageReference Include="Galosys.Foundation.AspNetCore" Version="26.10.29.1" />
       <PackageReference Include="Google.Cloud.BigQuery.V2" Version="3.12.0" />
+      <PackageReference Include="Google.Cloud.Storage.V1" Version="5.1.0" />
     </ItemGroup>
     <ItemGroup>
         <None Update="Swipeclock-Sites.csv" CopyToOutputDirectory="PreserveNewest" />

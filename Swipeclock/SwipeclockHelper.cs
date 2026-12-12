@@ -9,6 +9,7 @@ using Swipeclock;
 using Swipeclock.Models;
 using System.Threading;
 using System.Diagnostics;
+using System.Text.Json;
 
 public class SwipeclockHelper
 {
@@ -324,11 +325,80 @@ public class SwipeclockHelper
                 // PERMANENT ERRORS OR EXHAUSTED RETRIES
                 // =============================================
 
+                // TEMP:
+                if (!IsRetryableStatusCode(response.StatusCode) ||
+                    attempt == MAX_ATTEMPTS)
+                {
+                    if (response.StatusCode == HttpStatusCode.BadRequest &&
+                        requestUri.AbsolutePath.Contains(
+                            "/accruals",
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        string errorBody =
+                            await response.Content.ReadAsStringAsync();
+
+                        try
+                        {
+                            using JsonDocument errorJson =
+                                JsonDocument.Parse(errorBody);
+
+                            foreach (JsonProperty property in
+                                     errorJson.RootElement.EnumerateObject())
+                            {
+                                Console.Error.WriteLine(
+                                    $"  Error property: {property.Name}");
+
+                                if (property.Value.ValueKind ==
+                                    JsonValueKind.String)
+                                {
+                                    string value =
+                                        property.Value.GetString() ?? "";
+
+                                    // Print only short diagnostic messages.
+                                    // Avoid printing potentially sensitive payloads.
+                                    if (value.Length <= 200 &&
+                                        property.Name.Equals(
+                                            "message",
+                                            StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        Console.Error.WriteLine(
+                                            $"  Message: {value}");
+                                    }
+                                }
+                            }
+                        }
+                        catch (JsonException)
+                        {
+                            Console.Error.WriteLine(
+                                "  Error body is not valid JSON.");
+                        }
+
+                        Console.Error.WriteLine(
+                            "Accrual API HTTP 400 diagnostic:");
+
+                        // Avoid exposing response bodies that might contain
+                        // employee information or authentication details.
+                        // Log only whether a diagnostic body was supplied.
+                        Console.Error.WriteLine(
+                            $"  Response body present: " +
+                            $"{!string.IsNullOrWhiteSpace(errorBody)}");
+
+                        Console.Error.WriteLine(
+                            $"  Response content type: " +
+                            $"{response.Content.Headers.ContentType?.MediaType
+                               ?? "Unknown"}");
+                    }
+
+                    response.EnsureSuccessStatusCode();
+                }
+
+                /**
                 if (!IsRetryableStatusCode(response.StatusCode) ||
                     attempt == MAX_ATTEMPTS)
                 {
                     response.EnsureSuccessStatusCode();
                 }
+                */
             }
             catch (HttpRequestException ex)
                 when (ex.StatusCode == null &&

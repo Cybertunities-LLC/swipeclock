@@ -1,4 +1,3 @@
-
 public static class BigQueryTableRegistry
 {
     // =========================================================
@@ -12,6 +11,8 @@ public static class BigQueryTableRegistry
             "employees",
             "logins",
             "rules",
+            "integrated_scheduling_rules",
+            "optional_api_responses", 
             "timecards",
             "timecard_dates",
             "timecard_lines",

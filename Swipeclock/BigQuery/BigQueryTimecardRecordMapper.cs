@@ -409,6 +409,44 @@ public static class BigQueryTimecardRecordMapper
                             GetJson(line, field);
                     }
 
+                    // =========================================================
+// EXPANDED PUNCH EVENT FIELDS
+// =========================================================
+
+                    JsonElement? inPunchEvent =
+                        GetProperty(line, "InPunchEvent");
+
+                    JsonElement? outPunchEvent =
+                        GetProperty(line, "OutPunchEvent");
+
+// Unique punch event identifiers
+                    record["InPunchEventId"] =
+                        GetIdentifierString(inPunchEvent, "UniqueID");
+
+                    record["OutPunchEventId"] =
+                        GetIdentifierString(outPunchEvent, "UniqueID");
+
+// Punch event sources
+                    record["InPunchEventSource"] =
+                        GetString(inPunchEvent, "EventSource");
+
+                    record["OutPunchEventSource"] =
+                        GetString(outPunchEvent, "EventSource");
+
+// Punch classifications
+                    record["InPunchType"] =
+                        GetInt64(inPunchEvent, "PunchType");
+
+                    record["OutPunchType"] =
+                        GetInt64(outPunchEvent, "PunchType");
+
+// Biometric flags
+                    record["InPunchBioflag"] =
+                        GetInt64(inPunchEvent, "Bioflag");
+
+                    record["OutPunchBioflag"] =
+                        GetInt64(outPunchEvent, "Bioflag");
+
                     // Preserve the complete original line.
                     record["RawLine"] =
                         ToJson(line);

@@ -1,5 +1,7 @@
 using System.Threading;
+using System.Collections.Concurrent;
 using System.Net.Http.Headers;
+using System.Text.Json;
 using Swipeclock;
 
 // Swipeclock API:
@@ -151,8 +153,8 @@ bool testMode = true;
 bool clearExistingData = false;
 
 // Set to null to select the first testSiteCount distinct sites from the CSV.
-string? testSiteId = "97197";
-int testSiteCount = 4;
+string? testSiteId = "129121";
+int testSiteCount = 5;
 int maxConcurrentSites = 4;
 
 if (testSiteCount < 1 || maxConcurrentSites < 1)
@@ -165,6 +167,9 @@ bool retrieveHistoricalData = true;
 
 // Enable optimized BigQuery tracking writes.
 BigQueryTrackingWriter.UseStreamingInserts = true;
+
+// Safety switch. Keep false until recovery safeguards are complete.
+bool enableSharedBatchUploads = true;
 
 // Maximum simultaneous BigQuery data uploads.
 // Set to 1 to restore sequential processing.
@@ -184,6 +189,13 @@ if (maxConcurrentBigQueryUploads < 1)
 {
     throw new ArgumentOutOfRangeException(
         nameof(maxConcurrentBigQueryUploads));
+}
+
+if (!enableSharedBatchUploads)
+{
+    throw new InvalidOperationException(
+        "Shared batch migration execution is intentionally disabled " +
+        "until recovery and reconciliation safeguards are complete.");
 }
 
 // Maximum historical pay periods retrieved in test mode.
@@ -235,19 +247,36 @@ if (testMode)
     }
     else
     {
-        selectedSiteIds = siteIds
-            .Distinct(StringComparer.Ordinal)
-            .Take(testSiteCount)
+        string[] knownGoodTestSites =
+        {
+            "105495",
+            "118552",
+            "134683",
+            "129121"
+        };
+
+        selectedSiteIds = knownGoodTestSites
+            .Where(id => siteIds.Contains(id))
             .ToList();
+
+        if (selectedSiteIds.Count != knownGoodTestSites.Length)
+        {
+            throw new InvalidOperationException(
+                "One or more known-good test sites are missing from the CSV.");
+        }
     }
 }
 else
 {
-    selectedSiteIds = siteIds.Distinct(StringComparer.Ordinal).ToList();
+    selectedSiteIds = siteIds
+        .Distinct(StringComparer.Ordinal)
+        .ToList();
 }
 
 int sitesToProcess = selectedSiteIds.Count;
-Console.WriteLine($"Maximum concurrent sites: {maxConcurrentSites}");
+
+Console.WriteLine(
+    $"Maximum concurrent sites: {maxConcurrentSites}");
 
 Console.WriteLine($"Test mode: {testMode}");
 
@@ -262,23 +291,68 @@ if (testMode)
 
 
 // =========================================================
+// OPTIONAL SWIPECLOCK ENDPOINT DIAGNOSTICS
+// =========================================================
+
+bool runEndpointProbe = false;
+
+if (runEndpointProbe)
+{
+    Console.WriteLine(
+        "Running Swipeclock endpoint diagnostics...");
+
+    SwipeclockHelper.ConfigureApiRequests(
+        maxConcurrentRequests: 4,
+        requestTimeout: TimeSpan.FromSeconds(60));
+
+    await SwipeclockEndpointProbe.RunAsync();
+
+    Console.WriteLine(
+        "Endpoint diagnostics completed.");
+
+    return;
+}
+
+// =========================================================
+// HISTORICAL PAY PERIOD BOUNDARY DIAGNOSTIC
+// =========================================================
+
+bool runHistoricalBoundaryProbe = true;
+
+if (runHistoricalBoundaryProbe)
+{
+    Console.WriteLine(
+        "Running historical boundary diagnostic...");
+
+    await SwipeclockHistoricalBoundaryProbe.RunAsync(
+        "129121");
+
+    Console.WriteLine(
+        "Historical boundary diagnostic completed.");
+
+    return;
+}
+
+// =========================================================
 // INITIALIZE BIGQUERY CLIENT
 // =========================================================
 
 using var bigQueryClient =
     await BigQueryHelper.CreateClientAsync();
 
-// Resolve the job location from the actual destination dataset.
-var migrationDataset = await bigQueryClient.GetDatasetAsync(
-    BigQueryHelper.DatasetId);
+var migrationDataset =
+    await bigQueryClient.GetDatasetAsync(
+        BigQueryHelper.DatasetId);
 
-string jobLocation = migrationDataset.Resource.Location
-                     ?? throw new InvalidOperationException(
-                         "BigQuery dataset location was not returned.");
+string jobLocation =
+    migrationDataset.Resource.Location
+    ?? throw new InvalidOperationException(
+        "BigQuery dataset location was not returned.");
 
 ArgumentException.ThrowIfNullOrWhiteSpace(jobLocation);
 
-Console.WriteLine($"BigQuery job location: {jobLocation}");
+Console.WriteLine(
+    $"BigQuery job location: {jobLocation}");
 
 
 // =========================================================
@@ -294,6 +368,19 @@ await BigQueryHelper.EnsureTableExistsAsync(
     bigQueryClient,
     "rules",
     BigQuerySchemas.Rules());
+
+// =========================================================
+// INTEGRATED SCHEDULING RULES
+// =========================================================
+await BigQueryHelper.EnsureTableExistsAsync(
+    bigQueryClient,
+    "integrated_scheduling_rules",
+    BigQuerySchemas.IntegratedSchedulingRules());
+
+await BigQueryHelper.EnsureTableExistsAsync(
+    bigQueryClient,
+    "optional_api_responses",
+    BigQuerySchemas.OptionalApiResponses());
 
 await BigQueryHelper.EnsureTableExistsAsync(
     bigQueryClient,
@@ -340,7 +427,6 @@ await BigQueryHelper.EnsureTableExistsAsync(
     "ingestion_runs",
     BigQuerySchemas.IngestionRuns());
 
-
 await BigQueryHelper.EnsureTableExistsAsync(
     bigQueryClient,
     "migration_cleanup_runs",
@@ -360,6 +446,7 @@ await BigQueryHelper.EnsureTableExistsAsync(
     bigQueryClient,
     "ingestion_table_runs",
     BigQueryIngestionSchemas.IngestionTableRuns());
+
 
 // =========================================================
 // INITIALIZE NEW TIMECARD TABLES
@@ -405,6 +492,39 @@ await BigQueryHelper.EnsureTableExistsAsync(
     "timecard_approvals",
     BigQueryTimecardSchemas.TimecardApprovals());
 
+// =========================================================
+// STEP 14.7.6.5.4.4
+// ENSURE BATCH IDENTITY SCHEMAS
+// =========================================================
+
+// Existing tables have already been initialized.
+// Extend only registered migration data tables.
+
+Console.WriteLine(
+    "Validating BigQuery batch identity schemas...");
+
+foreach (string tableId in
+         BigQueryBatchSchemaHelper.GetMigrationDataTables())
+{
+    // Retrieve the existing table and its current schema.
+    var table = await bigQueryClient.GetTableAsync(
+        BigQueryHelper.DatasetId,
+        tableId);
+
+    var existingSchema = table.Resource.Schema
+                         ?? throw new InvalidOperationException(
+                             $"Missing schema for table {tableId}.");
+
+    // Add nullable BatchId while preserving existing fields.
+    await BigQueryBatchSchemaInitializer.EnsureTableAsync(
+        bigQueryClient,
+        tableId,
+        existingSchema);
+}
+
+Console.WriteLine(
+    "All migration tables have BatchId schema support.");
+
 
 // =========================================================
 // OPTIONAL DATA RESET
@@ -426,18 +546,23 @@ else
 // INITIALIZE MIGRATION RUN
 // =========================================================
 
-DateTimeOffset snapshotTime = DateTimeOffset.UtcNow;
+DateTimeOffset snapshotTime =
+    DateTimeOffset.UtcNow;
 
 Guid runId = Guid.NewGuid();
 
-Console.WriteLine($"Migration Run ID: {runId}");
+Console.WriteLine(
+    $"Migration Run ID: {runId}");
 
 int successfulSites = 0;
 int failedSites = 0;
 
+var failedSiteIds =
+    new System.Collections.Concurrent.ConcurrentDictionary<
+        string, byte>(StringComparer.Ordinal);
+
 long totalRecordsUploaded = 0;
 
-// Persist the original run configuration before processing any sites.
 await BigQueryMigrationTracker.RecordStatusAsync(
     bigQueryClient,
     runId,
@@ -452,32 +577,166 @@ await BigQueryMigrationTracker.RecordStatusAsync(
 // Track successfully uploaded records by table.
 var tableRecordCounts =
     BigQueryTableRegistry.CreateDataTableRecordCounts();
+
+
+// =========================================================
+// INITIALIZE SHARED BATCH PROCESSING
+// =========================================================
+
+string migrationStorageDirectory = Path.Combine(
+    Environment.GetFolderPath(
+        Environment.SpecialFolder.LocalApplicationData),
+    "SwipeclockMigration",
+    "shared-batches");
+
+string payloadDirectory = Path.Combine(
+    migrationStorageDirectory,
+    "payloads");
+
+string manifestDirectory = Path.Combine(
+    migrationStorageDirectory,
+    "manifests");
+
+var batchManifestStore =
+    new BigQueryBatchManifestStore(
+        manifestDirectory);
+
+var batchStatusManager =
+    new BigQueryBatchManifestStatusManager(
+        batchManifestStore);
+
+var batchUploadCoordinator =
+    new BigQueryBatchUploadCoordinator(
+        batchManifestStore,
+        batchStatusManager,
+        payloadDirectory,
+        jobLocation);
+
+var sharedBatchProcessor =
+    new BigQuerySharedBatchProcessor(
+        runId,
+        batchUploadCoordinator,
+        maxRecordsPerBatch: 10_000,
+        maxBytesPerBatch: 50L * 1024 * 1024);
+
+var preparedSites =
+    new ConcurrentDictionary<string, PreparedSiteState>(
+        StringComparer.Ordinal);
+
+
+// =========================================================
+// RECORD BATCH MANIFEST IN BIGQUERY
+// =========================================================
+
+async Task RecordBatchManifestAsync(
+    BigQueryBatchManifest manifest)
+{
+    var record = new
+    {
+        RunId = manifest.RunId.ToString("D"),
+
+        BatchId = manifest.BatchId.ToString("D"),
+
+        manifest.TableId,
+
+        manifest.UploadAttemptNumber,
+
+        SiteIds = manifest.SiteRecordCounts.Keys
+            .OrderBy(
+                siteId => siteId,
+                StringComparer.Ordinal)
+            .ToArray(),
+
+        SiteRecordCounts =
+            BigQueryDataConverter.ToJson(
+                manifest.SiteRecordCounts),
+
+        manifest.ExpectedRecordCount,
+
+        manifest.UploadedRecordCount,
+
+        manifest.PayloadSizeBytes,
+
+        manifest.PayloadHash,
+
+        manifest.PayloadLocation,
+
+        manifest.BigQueryJobId,
+
+        manifest.BigQueryJobProjectId,
+
+        manifest.BigQueryJobLocation,
+
+        Status = manifest.Status.ToString(),
+
+        CreatedAtUtc =
+            BigQueryDataConverter.ToTimestamp(
+                manifest.CreatedAtUtc),
+
+        UpdatedAtUtc =
+            BigQueryDataConverter.ToTimestamp(
+                manifest.UpdatedAtUtc),
+
+        SubmittedAtUtc =
+            manifest.SubmittedAtUtc.HasValue
+                ? BigQueryDataConverter.ToTimestamp(
+                    manifest.SubmittedAtUtc.Value)
+                : null,
+
+        CompletedAtUtc =
+            manifest.CompletedAtUtc.HasValue
+                ? BigQueryDataConverter.ToTimestamp(
+                    manifest.CompletedAtUtc.Value)
+                : null,
+
+        VerifiedAtUtc =
+            manifest.VerifiedAtUtc.HasValue
+                ? BigQueryDataConverter.ToTimestamp(
+                    manifest.VerifiedAtUtc.Value)
+                : null,
+
+        manifest.ErrorMessage
+    };
+
+    await BigQueryTrackingWriter.WriteAsync(
+        bigQueryClient,
+        "migration_batch_runs",
+        record);
+}
+
+
 // =========================================================
 // PROCESS SITES
 // =========================================================
 
-using var uploadSemaphore = new SemaphoreSlim(
-    maxConcurrentBigQueryUploads,
-    maxConcurrentBigQueryUploads);
+using var preparationSemaphore =
+    new SemaphoreSlim(
+        maxConcurrentBigQueryUploads,
+        maxConcurrentBigQueryUploads);
 
-var uploadCounterLock = new object();
-
-async Task ProcessSiteAsync(string siteId, int i)
+async Task ProcessSiteAsync(
+    string siteId,
+    int i)
 {
     DateTimeOffset siteStartedAt =
         DateTimeOffset.UtcNow;
 
-    string currentOperation = "RECORD RUNNING";
+    string currentOperation =
+        "RECORD RUNNING";
 
-    long recordsUploaded = 0;
-    int tablesCompleted = 0;
-    int tablesExpected;
-    lock (uploadCounterLock)
-    {
-        tablesExpected = tableRecordCounts.Count;
-    }
+    int tablesExpected =
+        tableRecordCounts.Count;
 
-    // Set after all API responses for this site have been retrieved.
+    var expectedRecordCounts =
+        new Dictionary<string, long>(
+            StringComparer.Ordinal);
+
+    var tableStartedAtUtc =
+        new Dictionary<string, DateTimeOffset>(
+            StringComparer.Ordinal);
+
+    var siteStateLock = new object();
+
     DateTimeOffset? capturedAtUtc = null;
 
     Console.WriteLine();
@@ -493,249 +752,163 @@ async Task ProcessSiteAsync(string siteId, int i)
     var mapperLock = new object();
 
 
-// =====================================================
-// LOCAL UPLOAD AND RECORD COUNTING FUNCTION
-// =====================================================
+    // =========================================================
+// STAGE SITE RECORDS BEFORE SHARED BATCH COMMIT
+// =========================================================
 
-    async Task UploadRecordsAsync(
+    var stagedSiteRecords =
+        new System.Collections.Concurrent.ConcurrentDictionary<
+            string,
+            List<System.Text.Json.Nodes.JsonObject>>(
+            StringComparer.Ordinal);
+
+
+    // =====================================================
+    // LOCAL RECORD PREPARATION FUNCTION
+    // =====================================================
+
+    async Task PrepareRecordsAsync(
         string tableId,
         Func<IEnumerable<object>> recordsFactory)
     {
-        await uploadSemaphore.WaitAsync();
+        await preparationSemaphore.WaitAsync();
 
-        string uploadOperation = $"MAP {tableId}";
+        string preparationOperation =
+            $"MAP {tableId}";
+
+        DateTimeOffset tableStartedAt =
+            DateTimeOffset.UtcNow;
+
+        int expectedRecordCount = 0;
 
         try
         {
-            // Prevent concurrent mapping of shared API models.
             List<object> rows;
 
             lock (mapperLock)
             {
-                rows = recordsFactory().ToList();
+                rows = recordsFactory()
+                    .ToList();
             }
 
-            DateTimeOffset captureTime = capturedAtUtc
-                                         ?? throw new InvalidOperationException(
-                                             "Site capture timestamp has not been initialized.");
+            expectedRecordCount =
+                rows.Count;
 
-            DateTimeOffset uploadStartedAt = DateTimeOffset.UtcNow;
+            DateTimeOffset captureTime =
+                capturedAtUtc
+                ?? throw new InvalidOperationException(
+                    "Site capture timestamp has not been initialized.");
 
-            const int siteAttemptNumber = 1;
-            const int uploadAttemptNumber = 1;
+            lock (siteStateLock)
+            {
+                if (!expectedRecordCounts.TryAdd(
+                        tableId,
+                        expectedRecordCount))
+                {
+                    throw new InvalidOperationException(
+                        $"Table {tableId} was prepared more than once " +
+                        $"for site {siteId}.");
+                }
 
+                tableStartedAtUtc.Add(
+                    tableId,
+                    tableStartedAt);
+            }
 
-            // =================================================
-            // GENERATE DETERMINISTIC JOB IDENTIFIERS
-            // =================================================
+            preparationOperation =
+                $"TRACK RUNNING {tableId}";
 
-            string? plannedJobId = rows.Count == 0
-                ? null
-                : BigQueryJobIdHelper.CreateUploadJobId(
+            await BigQueryTableIngestionTracker
+                .RecordStatusAsync(
+                    bigQueryClient,
                     runId,
                     siteId,
+                    snapshotTime,
+                    captureTime,
                     tableId,
-                    siteAttemptNumber,
-                    uploadAttemptNumber);
+                    tableStartedAt,
+                    "RUNNING",
+                    siteAttemptNumber: 1,
+                    uploadAttemptNumber: 1,
+                    expectedRecordCount:
+                    expectedRecordCount);
 
-            string? plannedJobProjectId = plannedJobId == null
-                ? null
-                : BigQueryHelper.ProjectId;
+            preparationOperation =
+                $"PREPARE {tableId}";
 
-            string? plannedJobLocation = plannedJobId == null
-                ? null
-                : jobLocation;
+            IEnumerable<
+                    System.Text.Json.Nodes.JsonObject>
+                preparedRecords =
+                    BigQueryHelper
+                        .PrepareMigrationRecords(
+                            tableId,
+                            siteId,
+                            rows,
+                            runId,
+                            captureTime);
 
+// Keep records isolated until all 18 tables
+// have been prepared successfully.
 
-            // =================================================
-            // PERSIST RUNNING STATUS BEFORE UPLOADING
-            // =================================================
+            var stagedRecords = preparedRecords.ToList();
 
-            uploadOperation = $"TRACK RUNNING {tableId}";
-
-            Console.WriteLine(
-                $"Site {siteId}: Starting upload to {tableId} " +
-                $"({rows.Count:N0} records).");
-
-            await BigQueryTableIngestionTracker.RecordStatusAsync(
-                bigQueryClient,
-                runId,
-                siteId,
-                snapshotTime,
-                captureTime,
-                tableId,
-                uploadStartedAt,
-                "RUNNING",
-                siteAttemptNumber: siteAttemptNumber,
-                uploadAttemptNumber: uploadAttemptNumber,
-                expectedRecordCount: rows.Count,
-                bigQueryJobId: plannedJobId,
-                bigQueryJobProjectId: plannedJobProjectId,
-                bigQueryJobLocation: plannedJobLocation);
-
-            BigQueryUploadResult? result = null;
-
-            try
+            if (!stagedSiteRecords.TryAdd(tableId, stagedRecords))
             {
-                // =============================================
-                // UPLOAD DATA
-                // =============================================
-
-                uploadOperation = $"UPLOAD {tableId}";
-
-                result = await BigQueryHelper.UploadBatchAsync(
-                    bigQueryClient,
-                    tableId,
-                    rows,
-                    runId: runId,
-                    capturedAtUtc: captureTime,
-                    jobId: plannedJobId,
-                    jobLocation: plannedJobLocation);
-
-
-                // =============================================
-                // VERIFY JOB IDENTITY
-                // =============================================
-
-                if (plannedJobId != null &&
-                    (!string.Equals(
-                         result.JobId,
-                         plannedJobId,
-                         StringComparison.Ordinal) ||
-                     !string.Equals(
-                         result.JobProjectId,
-                         plannedJobProjectId,
-                         StringComparison.Ordinal) ||
-                     !string.Equals(
-                         result.JobLocation,
-                         plannedJobLocation,
-                         StringComparison.OrdinalIgnoreCase)))
-                {
-                    throw new InvalidOperationException(
-                        $"Unexpected BigQuery job identity " +
-                        $"for {tableId}.");
-                }
-
-
-                // =============================================
-                // THREAD-SAFE RECORD COUNTING
-                // =============================================
-
-                if (result.UploadedRecordCount.HasValue)
-                {
-                    lock (uploadCounterLock)
-                    {
-                        recordsUploaded +=
-                            result.UploadedRecordCount.Value;
-
-                        tableRecordCounts[tableId] +=
-                            result.UploadedRecordCount.Value;
-                    }
-                }
-
-
-                // =============================================
-                // VERIFY RECORD COUNTS
-                // =============================================
-
-                uploadOperation = $"VERIFY {tableId}";
-
-                if (result.RecordCountsMatch != true)
-                {
-                    throw new InvalidOperationException(
-                        $"Unable to verify record count for {tableId}. " +
-                        $"Expected {rows.Count}, actual " +
-                        $"{result.UploadedRecordCount?.ToString()
-                           ?? "unknown"}.");
-                }
-            }
-            catch (Exception uploadException)
-            {
-                // An ambiguous outcome may represent a job
-                // that successfully committed.
-                const string uploadStatus = "UNKNOWN";
-
-                try
-                {
-                    await BigQueryTableIngestionTracker.RecordStatusAsync(
-                        bigQueryClient,
-                        runId,
-                        siteId,
-                        snapshotTime,
-                        captureTime,
-                        tableId,
-                        uploadStartedAt,
-                        uploadStatus,
-                        siteAttemptNumber: siteAttemptNumber,
-                        uploadAttemptNumber: uploadAttemptNumber,
-                        expectedRecordCount: rows.Count,
-                        uploadedRecordCount: result?.UploadedRecordCount,
-                        bigQueryJobId: plannedJobId,
-                        bigQueryJobProjectId: plannedJobProjectId,
-                        bigQueryJobLocation: plannedJobLocation,
-                        completedAt: DateTimeOffset.UtcNow,
-                        errorMessage: uploadException.Message);
-                }
-                catch (Exception trackingException)
-                {
-                    Console.Error.WriteLine(
-                        $"Unable to record upload outcome " +
-                        $"for {tableId}: {trackingException}");
-                }
-
-                throw;
-            }
-
-
-            // =================================================
-            // PERSIST TERMINAL TABLE STATUS
-            // =================================================
-
-            uploadOperation = $"TRACK COMPLETED {tableId}";
-
-            await BigQueryTableIngestionTracker.RecordStatusAsync(
-                bigQueryClient,
-                runId,
-                siteId,
-                snapshotTime,
-                captureTime,
-                tableId,
-                uploadStartedAt,
-                result.IsEmpty ? "EMPTY" : "COMPLETED",
-                siteAttemptNumber: siteAttemptNumber,
-                uploadAttemptNumber: uploadAttemptNumber,
-                expectedRecordCount: result.ExpectedRecordCount,
-                uploadedRecordCount: result.UploadedRecordCount,
-                bigQueryJobId: result.JobId,
-                bigQueryJobProjectId: result.JobProjectId,
-                bigQueryJobLocation: result.JobLocation,
-                completedAt: result.CompletedAtUtc);
-
-
-            // =================================================
-            // THREAD-SAFE TABLE COMPLETION COUNT
-            // =================================================
-
-            lock (uploadCounterLock)
-            {
-                tablesCompleted++;
+                throw new InvalidOperationException(
+                    $"Table {tableId} was already staged for site {siteId}.");
             }
 
             Console.WriteLine(
-                $"Site {siteId}: Finished upload to {tableId}.");
+                $"Site {siteId}: Prepared " +
+                $"{expectedRecordCount:N0} records " +
+                $"for {tableId}.");
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine(
-                $"Site {siteId}: Failed operation: {uploadOperation}");
+                $"Site {siteId}: Failed operation: " +
+                preparationOperation);
+
+            if (capturedAtUtc.HasValue &&
+                expectedRecordCounts.ContainsKey(tableId))
+            {
+                try
+                {
+                    await BigQueryTableIngestionTracker
+                        .RecordStatusAsync(
+                            bigQueryClient,
+                            runId,
+                            siteId,
+                            snapshotTime,
+                            capturedAtUtc.Value,
+                            tableId,
+                            tableStartedAt,
+                            "FAILED",
+                            siteAttemptNumber: 1,
+                            uploadAttemptNumber: 1,
+                            expectedRecordCount:
+                            expectedRecordCount,
+                            completedAt:
+                            DateTimeOffset.UtcNow,
+                            errorMessage:
+                            ex.Message);
+                }
+                catch (Exception trackingException)
+                {
+                    Console.Error.WriteLine(
+                        $"Unable to record preparation failure " +
+                        $"for {tableId}: {trackingException}");
+                }
+            }
 
             throw new InvalidOperationException(
-                $"Site {siteId}: {uploadOperation} failed.",
+                $"Site {siteId}: " +
+                $"{preparationOperation} failed.",
                 ex);
         }
         finally
         {
-            uploadSemaphore.Release();
+            preparationSemaphore.Release();
         }
     }
 
@@ -763,64 +936,97 @@ async Task ProcessSiteAsync(string siteId, int i)
         // RETRIEVE API TOKEN
         // =================================================
 
-        currentOperation = "GET API token";
+        currentOperation =
+            "GET API token";
 
         string token =
             await SwipeclockHelper
                 .GetSwipeclockApiToken(siteId);
 
 
-// =================================================
-// PARALLEL INDEPENDENT API REQUESTS
-// =================================================
+        // =================================================
+        // PARALLEL INDEPENDENT API REQUESTS
+        // =================================================
 
-        currentOperation = "GET independent API endpoints";
+        currentOperation =
+            "GET independent API endpoints";
 
         var apiStopwatch =
-            System.Diagnostics.Stopwatch.StartNew();
+            System.Diagnostics.Stopwatch
+                .StartNew();
 
         var groupsTask =
-            SwipeclockHelper.GetSwipeclockApiResult<Groups>(
-                siteId,
-                token,
-                "groups");
+            SwipeclockHelper
+                .GetSwipeclockApiResult<Groups>(
+                    siteId,
+                    token,
+                    "groups");
 
         var employeesTask =
-            SwipeclockHelper.GetSwipeclockApiPagedResult
-                <ApiResponseBaseEmployee, Employee>(
-                    siteId,
-                    token,
-                    "employees?onlyActive=false" +
-                    "&showSupervisor=true" +
-                    "&showNotifications=true" +
-                    "&showEssInfo=true" +
-                    "&showAnnouncements=true" +
-                    "&showGroups=true" +
-                    "&showCurrency=false");
+            SwipeclockHelper
+                .GetSwipeclockApiPagedResult
+                    <ApiResponseBaseEmployee, Employee>(
+                        siteId,
+                        token,
+                        "employees?onlyActive=false" +
+                        "&showSupervisor=true" +
+                        "&showNotifications=true" +
+                        "&showEssInfo=true" +
+                        "&showAnnouncements=true" +
+                        "&showGroups=true" +
+                        "&showCurrency=false");
 
         var loginsTask =
-            SwipeclockHelper.GetSwipeclockApiPagedResult
-                <ApiResponseLogins, Login>(
-                    siteId,
-                    token,
-                    "logins");
+            SwipeclockHelper
+                .GetSwipeclockApiPagedResult
+                    <ApiResponseLogins, Login>(
+                        siteId,
+                        token,
+                        "logins");
 
         var rulesTask =
-            SwipeclockHelper.GetSwipeclockApiResult<ApiResponseRules>(
-                siteId,
-                token,
-                "rules");
+            SwipeclockHelper
+                .GetSwipeclockApiResult<ApiResponseRules>(
+                    siteId,
+                    token,
+                    "rules");
+
+// =========================================================
+// OPTIONAL INTEGRATED SCHEDULING RULES
+// =========================================================
+
+        var integratedSchedulingTask = Task.Run(async () =>
+        {
+            try
+            {
+                return await SwipeclockHelper.GetSwipeclockApiResult(
+                    siteId,
+                    token,
+                    "rules/integratedscheduling");
+            }
+            catch (HttpRequestException ex)
+                when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                Console.WriteLine(
+                    $"Site {siteId}: Integrated scheduling " +
+                    "rules are not available.");
+
+                return (string?)null;
+            }
+        });
 
 
-// =================================================
-// WAIT FOR ALL INDEPENDENT API REQUESTS
-// =================================================
+        // =================================================
+        // WAIT FOR ALL INDEPENDENT API REQUESTS
+        // =================================================
 
-        Task independentApiTasks = Task.WhenAll(
-            groupsTask,
-            employeesTask,
-            loginsTask,
-            rulesTask);
+        Task independentApiTasks =
+            Task.WhenAll(
+                groupsTask,
+                employeesTask,
+                loginsTask,
+                rulesTask,
+                integratedSchedulingTask);
 
         try
         {
@@ -828,15 +1034,17 @@ async Task ProcessSiteAsync(string siteId, int i)
         }
         catch
         {
-            var failures = independentApiTasks.Exception?
-                .Flatten()
-                .InnerExceptions;
+            var failures =
+                independentApiTasks.Exception?
+                    .Flatten()
+                    .InnerExceptions;
 
             if (failures != null)
             {
                 foreach (var failure in failures)
                 {
-                    Console.Error.WriteLine(failure.ToString());
+                    Console.Error.WriteLine(
+                        failure.ToString());
                 }
             }
 
@@ -844,21 +1052,46 @@ async Task ProcessSiteAsync(string siteId, int i)
         }
 
 
-// =================================================
-// COLLECT AND VALIDATE API RESPONSES
-// =================================================
+        // =================================================
+        // COLLECT AND VALIDATE API RESPONSES
+        // =================================================
 
-        var groups = await groupsTask
-                     ?? throw new InvalidOperationException(
-                         $"Groups response is null for site {siteId}");
+        var groups =
+            await groupsTask
+            ?? throw new InvalidOperationException(
+                $"Groups response is null for site {siteId}");
 
-        var employees = await employeesTask;
+        var employees =
+            await employeesTask;
 
-        var logins = await loginsTask;
+        var logins =
+            await loginsTask;
 
-        var rules = await rulesTask
-                    ?? throw new InvalidOperationException(
-                        $"Rules response is null for site {siteId}");
+        var rules =
+            await rulesTask
+            ?? throw new InvalidOperationException(
+                $"Rules response is null for site {siteId}");
+
+
+// =========================================================
+// COLLECT OPTIONAL INTEGRATED SCHEDULING RESPONSE
+// =========================================================
+
+        string? integratedSchedulingJson =
+            await integratedSchedulingTask;
+
+        if (!string.IsNullOrWhiteSpace(integratedSchedulingJson))
+        {
+            Console.WriteLine(
+                $"Site {siteId}: Integrated scheduling " +
+                "configuration retrieved successfully.");
+        }
+        else
+        {
+            Console.WriteLine(
+                $"Site {siteId}: No integrated scheduling " +
+                "configuration available.");
+        }
 
         groups.SetSnapshotAtUtc(snapshotTime);
         employees.SetSnapshotAtUtc(snapshotTime);
@@ -873,13 +1106,16 @@ async Task ProcessSiteAsync(string siteId, int i)
             $"{apiStopwatch.Elapsed.TotalSeconds:N3} seconds.");
 
 
-// =================================================
-// TIMECARDS
-// =================================================
+        // =================================================
+        // TIMECARDS
+        // =================================================
 
-        currentOperation = "GET timecards";
+        currentOperation =
+            "GET timecards";
 
-        IReadOnlyList<ApiResponseTimecards> timecardPeriods;
+        IReadOnlyList<ApiResponseTimecards>
+            timecardPeriods;
+
         string? historicalCoverageWarning = null;
 
         if (retrieveHistoricalData)
@@ -888,127 +1124,152 @@ async Task ProcessSiteAsync(string siteId, int i)
             {
                 timecardPeriods =
                     await SwipeclockHistoricalTimecardHelper
-                        .GetHistoricalTimecardsAsync(
+                        .GetHistoricalTimecardsAsync
+                        (
                             siteId,
                             token,
                             snapshotTime,
-                            maxPayPeriods: testMode
+                            maxPayPeriods:
+                            testMode
                                 ? testMaxHistoricalPayPeriods
                                 : null);
             }
             catch (MissingCurrentPayPeriodException ex)
                 when (employees.Results.Count == 0)
             {
-                historicalCoverageWarning = ex.Message;
-                timecardPeriods = Array.Empty<ApiResponseTimecards>();
+                historicalCoverageWarning =
+                    ex.Message;
+
+                timecardPeriods =
+                    Array.Empty<ApiResponseTimecards>();
+
                 Console.Error.WriteLine(
-                    $"Site {siteId}: Historical coverage unverified. " +
-                    "Continuing independent endpoint ingestion.");
+                    $"Site {siteId}: Historical coverage " +
+                    "unverified. Continuing independent " +
+                    "endpoint ingestion.");
             }
         }
         else
         {
             var currentTimecards =
                 await SwipeclockHelper
-                    .GetSwipeclockApiResult<ApiResponseTimecards>(
+                    .GetSwipeclockApiResult<
+                        ApiResponseTimecards>(
                         siteId,
                         token,
-                        "timecards?includeAccrualBalances=true" +
+                        "timecards?" +
+                        "includeAccrualBalances=true" +
                         "&includeMobilePunches=true")
                 ?? throw new InvalidOperationException(
-                    $"Timecards response is null for site {siteId}");
+                    $"Timecards response is null " +
+                    $"for site {siteId}");
 
-            currentTimecards.SetSnapshotAtUtc(snapshotTime);
+            currentTimecards.SetSnapshotAtUtc(
+                snapshotTime);
 
-            timecardPeriods = new[] { currentTimecards };
+            timecardPeriods =
+                new[] { currentTimecards };
         }
 
         Console.WriteLine(
-            $"Total timecard pay periods: {timecardPeriods.Count:N0}");
+            $"Total timecard pay periods: " +
+            $"{timecardPeriods.Count:N0}");
 
         Console.WriteLine(
             $"Total timecards retrieved: " +
-            $"{timecardPeriods.Sum(p => (long)p.TimeCards.Count):N0}");
+            $"{timecardPeriods.Sum(
+                p => (long)p.TimeCards.Count):N0}");
 
 
-// =================================================
-// PARALLEL REMAINING API REQUESTS
-// =================================================
+        // =================================================
+        // PARALLEL REMAINING API REQUESTS
+        // =================================================
 
-        currentOperation = "GET remaining API endpoints";
+        currentOperation =
+            "GET remaining API endpoints";
 
         var remainingApiStopwatch =
-            System.Diagnostics.Stopwatch.StartNew();
+            System.Diagnostics.Stopwatch
+                .StartNew();
 
 
-// =================================================
-// TIMECARD PUNCH STATUS
-// =================================================
+        // =================================================
+        // TIMECARD PUNCH STATUS
+        // =================================================
 
         var punchStatusTask =
             SwipeclockHelper
-                .GetSwipeclockApiResult<ApiResponseTimecardPunchStatus>(
+                .GetSwipeclockApiResult<
+                    ApiResponseTimecardPunchStatus>(
                     siteId,
                     token,
-                    "timecards/punchstatus?onlyActive=false" +
+                    "timecards/punchstatus?" +
+                    "onlyActive=false" +
                     "&includeNull=true");
 
 
-// =================================================
-// TIMEOFF REQUESTS
-// =================================================
+        // =================================================
+        // TIMEOFF REQUESTS
+        // =================================================
 
         var timeoffRequestsTask =
             SwipeclockHelper
                 .GetSwipeclockApiPagedResult
-                    <ApiResponseTimeoffRequests, TimeoffRequest>(
-                        siteId,
-                        token,
-                        "timeoffrequests");
+                <ApiResponseTimeoffRequests,
+                    TimeoffRequest>(
+                    siteId,
+                    token,
+                    "timeoffrequests");
 
 
-// =================================================
-// TIMEOFF REQUEST CATEGORIES
-// =================================================
+        // =================================================
+        // TIMEOFF REQUEST CATEGORIES
+        // =================================================
 
         var categoriesTask =
             SwipeclockHelper
-                .GetSwipeclockApiResult
-                    <ApiResponseTimeoffRequestCategories>(
-                        siteId,
-                        token,
-                        "timeoffrequests/categories");
-
-
-// =================================================
-// HISTORICAL TIMECARD SUMMARIES
-// =================================================
-
-        var summaryPeriodsTask = historicalCoverageWarning != null
-            ? null
-            : SwipeclockHistoricalTimecardSummaryHelper
-                .GetHistoricalSummariesAsync(
+                .GetSwipeclockApiResult<
+                    ApiResponseTimeoffRequestCategories>(
                     siteId,
                     token,
-                    timecardPeriods,
-                    snapshotTime);
+                    "timeoffrequests/categories");
 
 
-// =================================================
-// WAIT FOR ALL REMAINING API REQUESTS
-// =================================================
+        // =================================================
+        // HISTORICAL TIMECARD SUMMARIES
+        // =================================================
 
-        var remainingTasks = new List<Task>
-        {
-            punchStatusTask,
-            timeoffRequestsTask,
-            categoriesTask
-        };
+        var summaryPeriodsTask =
+            historicalCoverageWarning != null
+                ? null
+                : SwipeclockHistoricalTimecardSummaryHelper
+                    .GetHistoricalSummariesAsync(
+                        siteId,
+                        token,
+                        timecardPeriods,
+                        snapshotTime);
+
+
+        // =================================================
+        // WAIT FOR ALL REMAINING API REQUESTS
+        // =================================================
+
+        var remainingTasks =
+            new List<Task>
+            {
+                punchStatusTask,
+                timeoffRequestsTask,
+                categoriesTask
+            };
 
         if (summaryPeriodsTask != null)
-            remainingTasks.Add(summaryPeriodsTask);
+        {
+            remainingTasks.Add(
+                summaryPeriodsTask);
+        }
 
-        Task remainingApiTasks = Task.WhenAll(remainingTasks);
+        Task remainingApiTasks =
+            Task.WhenAll(remainingTasks);
 
         try
         {
@@ -1016,15 +1277,17 @@ async Task ProcessSiteAsync(string siteId, int i)
         }
         catch
         {
-            var failures = remainingApiTasks.Exception?
-                .Flatten()
-                .InnerExceptions;
+            var failures =
+                remainingApiTasks.Exception?
+                    .Flatten()
+                    .InnerExceptions;
 
             if (failures != null)
             {
                 foreach (var failure in failures)
                 {
-                    Console.Error.WriteLine(failure.ToString());
+                    Console.Error.WriteLine(
+                        failure.ToString());
                 }
             }
 
@@ -1032,24 +1295,31 @@ async Task ProcessSiteAsync(string siteId, int i)
         }
 
 
-// =================================================
-// COLLECT AND VALIDATE API RESPONSES
-// =================================================
+        // =================================================
+        // COLLECT AND VALIDATE API RESPONSES
+        // =================================================
 
-        var punchStatus = await punchStatusTask
-                          ?? throw new InvalidOperationException(
-                              $"Punch status response is null for site {siteId}");
+        var punchStatus =
+            await punchStatusTask
+            ?? throw new InvalidOperationException(
+                $"Punch status response is null " +
+                $"for site {siteId}");
 
-        var timeoffRequests = await timeoffRequestsTask;
+        var timeoffRequests =
+            await timeoffRequestsTask;
 
-        var categories = await categoriesTask
-                         ?? throw new InvalidOperationException(
-                             $"Categories response is null for site {siteId}");
+        var categories =
+            await categoriesTask
+            ?? throw new InvalidOperationException(
+                $"Categories response is null " +
+                $"for site {siteId}");
 
-        IReadOnlyList<ApiResponseTimecardSummary> summaryPeriods =
-            summaryPeriodsTask == null
-                ? Array.Empty<ApiResponseTimecardSummary>()
-                : await summaryPeriodsTask;
+        IReadOnlyList<ApiResponseTimecardSummary>
+            summaryPeriods =
+                summaryPeriodsTask == null
+                    ? Array.Empty<
+                        ApiResponseTimecardSummary>()
+                    : await summaryPeriodsTask;
 
         punchStatus.SetSnapshotAtUtc(snapshotTime);
         timeoffRequests.SetSnapshotAtUtc(snapshotTime);
@@ -1061,294 +1331,395 @@ async Task ProcessSiteAsync(string siteId, int i)
 
         Console.WriteLine(
             $"Total employee summaries retrieved: " +
-            $"{summaryPeriods.Sum(p => (long)p.TimeCards.Count):N0}");
+            $"{summaryPeriods.Sum(
+                p => (long)p.TimeCards.Count):N0}");
 
         remainingApiStopwatch.Stop();
 
         Console.WriteLine(
             $"Site {siteId}: Remaining API retrieval " +
             $"completed in " +
-            $"{remainingApiStopwatch.Elapsed.TotalSeconds:N3} seconds.");
+            $"{remainingApiStopwatch.Elapsed.TotalSeconds:N3} " +
+            "seconds.");
 
-
-        // Record the completion of this site-level data capture.
-        capturedAtUtc = DateTimeOffset.UtcNow;
+        capturedAtUtc =
+            DateTimeOffset.UtcNow;
 
         Console.WriteLine(
             $"Site data captured at: {capturedAtUtc:O}");
 
 
         // =================================================
-// PARALLEL BIGQUERY DATA UPLOADS
-// =================================================
+        // PREPARE RECORDS FOR SHARED BATCHING
+        // =================================================
 
-        currentOperation = "PARALLEL BIGQUERY UPLOADS";
+        currentOperation =
+            "PREPARE SHARED BIGQUERY BATCHES";
 
-        Console.WriteLine(
-            $"Uploading data for site {siteId}");
-
-        Console.WriteLine(
-            $"Maximum concurrent BigQuery uploads: " +
-            $"{maxConcurrentBigQueryUploads}");
-
-        var uploadStopwatch =
-            System.Diagnostics.Stopwatch.StartNew();
-
-        var uploadTasks = new List<Task>
+        if (historicalCoverageWarning != null)
         {
-            // GROUPS
-            UploadRecordsAsync(
-                "groups",
-                () => BigQueryRecordMapper.MapGroups(
-                    groups.Results)),
+            currentOperation =
+                "HISTORICAL COVERAGE UNVERIFIED";
 
-            // EMPLOYEES
-            UploadRecordsAsync(
-                "employees",
-                () => BigQueryRecordMapper.MapEmployees(
-                    employees.Results)),
+            Console.Error.WriteLine(
+                $"Site {siteId}: Historical coverage unverified. " +
+                "Skipping shared batch preparation.");
 
-            // LOGINS
-            UploadRecordsAsync(
-                "logins",
-                () => BigQueryRecordMapper.MapLogins(
-                    logins.Results)),
-
-            // RULES
-            UploadRecordsAsync(
-                "rules",
-                () => BigQueryRecordMapper.MapRules(
-                    rules.Results)),
-
-            // TIMECARD PUNCH STATUS
-            UploadRecordsAsync(
-                "timecard_punch_status",
-                () => BigQueryRecordMapper
-                    .MapTimecardPunchStatus(punchStatus)),
-
-            // TIMEOFF REQUESTS
-            UploadRecordsAsync(
-                "timeoff_requests",
-                () => BigQueryRecordMapper.MapTimeoffRequests(
-                    timeoffRequests.Results)),
-
-            // TIMEOFF REQUEST CATEGORIES
-            UploadRecordsAsync(
-                "timeoff_request_categories",
-                () => BigQueryRecordMapper
-                    .MapTimeoffRequestCategories(categories))
-        };
-
-        // Do not mark unverified historical tables EMPTY or COMPLETED.
-        if (historicalCoverageWarning == null)
-        {
-            uploadTasks.AddRange(new Task[]
-            {
-                // HISTORICAL TIMECARDS
-                UploadRecordsAsync(
-                    "timecards",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryRecordMapper.MapTimecards(period))),
-
-                // TIMECARD DATES
-                UploadRecordsAsync(
-                    "timecard_dates",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryTimecardRecordMapper
-                            .MapTimecardDates(period))),
-
-                // TIMECARD LINES
-                UploadRecordsAsync(
-                    "timecard_lines",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryTimecardRecordMapper
-                            .MapTimecardLines(period))),
-
-                // TIMECARD LINE VARIABLES
-                UploadRecordsAsync(
-                    "timecard_line_variables",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryTimecardVariableMapper
-                            .MapTimecardLineVariables(period))),
-
-                // TIMECARD LINE EDITS
-                UploadRecordsAsync(
-                    "timecard_line_edits",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryTimecardRecordMapper
-                            .MapTimecardLineEdits(period))),
-
-                // TIMECARD LINE EDIT VARIABLES
-                UploadRecordsAsync(
-                    "timecard_line_edit_variables",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryTimecardVariableMapper
-                            .MapTimecardLineEditVariables(period))),
-
-                // TIMECARD SUMMARY CATEGORIES
-                UploadRecordsAsync(
-                    "timecard_summary_categories",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryTimecardRecordMapper
-                            .MapTimecardSummaryCategories(period))),
-
-                // TIMECARD NOTIFICATIONS
-                UploadRecordsAsync(
-                    "timecard_notifications",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryTimecardRecordMapper
-                            .MapTimecardNotifications(period))),
-
-                // TIMECARD APPROVALS
-                UploadRecordsAsync(
-                    "timecard_approvals",
-                    () => timecardPeriods.SelectMany(period =>
-                        BigQueryTimecardApprovalMapper
-                            .MapTimecardApprovals(period))),
-
-                // HISTORICAL TIMECARD SUMMARIES
-                UploadRecordsAsync(
-                    "timecard_summary",
-                    () => summaryPeriods.SelectMany(period =>
-                        BigQueryRecordMapper
-                            .MapTimecardSummary(period))),
-            });
+            throw new InvalidOperationException(
+                historicalCoverageWarning);
         }
 
+        // =========================================================
+// OPTIONAL API HISTORICAL RANGE
+// =========================================================
 
-// =================================================
-// WAIT FOR ALL PARALLEL UPLOADS
-// =================================================
+        DateOnly? optionalHistoricalStart = null;
+        DateOnly? optionalHistoricalEnd = null;
 
-        Task allUploads = Task.WhenAll(uploadTasks);
+        if (timecardPeriods.Count > 0)
+        {
+            optionalHistoricalStart = DateOnly.Parse(
+                timecardPeriods.First().PayPeriodBeginDate!);
+
+            optionalHistoricalEnd = DateOnly.Parse(
+                timecardPeriods.Last().PayPeriodEndDate!);
+        }
+
+        if (!testMode)
+        {
+            throw new InvalidOperationException(
+                "Production optional API historical coverage " +
+                "has not yet been verified. " +
+                "Do not proceed until complete endpoint-specific " +
+                "historical boundaries are established.");
+        }
+
+        IReadOnlyList<object> optionalApiRecords =
+            Array.Empty<object>();
+
+        if (optionalHistoricalStart.HasValue &&
+            optionalHistoricalEnd.HasValue)
+        {
+            currentOperation =
+                "RETRIEVE OPTIONAL API DATA";
+
+            optionalApiRecords =
+                await SwipeclockOptionalApiCollector.CollectAsync(
+                    siteId,
+                    token,
+                    optionalHistoricalStart.Value,
+                    optionalHistoricalEnd.Value,
+                    snapshotTime.UtcDateTime);
+
+            Console.WriteLine(
+                $"Site {siteId}: Retrieved " +
+                $"{optionalApiRecords.Count:N0} optional API response records.");
+        }
+
+        Console.WriteLine(
+            $"Preparing shared BigQuery records " +
+            $"for site {siteId}");
+
+        Console.WriteLine(
+            $"Maximum concurrent record-preparation tasks: " +
+            $"{maxConcurrentBigQueryUploads}");
+
+        var preparationStopwatch =
+            System.Diagnostics.Stopwatch
+                .StartNew();
+
+        var preparationTasks =
+            new List<Task>
+            {
+                PrepareRecordsAsync(
+                    "groups",
+                    () => BigQueryRecordMapper
+                        .MapGroups(groups.Results)),
+
+                PrepareRecordsAsync(
+                    "employees",
+                    () => BigQueryRecordMapper
+                        .MapEmployees(employees.Results)),
+
+                PrepareRecordsAsync(
+                    "logins",
+                    () => BigQueryRecordMapper
+                        .MapLogins(logins.Results)),
+
+                PrepareRecordsAsync(
+                    "rules",
+                    () => BigQueryRecordMapper
+                        .MapRules(rules.Results)),
+
+                // =========================================================
+// INTEGRATED SCHEDULING RULES
+// =========================================================
+
+                PrepareRecordsAsync(
+                    "integrated_scheduling_rules",
+                    () =>
+                    {
+                        if (string.IsNullOrWhiteSpace(integratedSchedulingJson))
+                        {
+                            return Array.Empty<object>();
+                        }
+
+                        using var document = JsonDocument.Parse(
+                            integratedSchedulingJson);
+
+                        var record = new Dictionary<string, object?>
+                        {
+                            ["SiteId"] = siteId,
+                            ["SnapshotAtUtc"] = snapshotTime.ToString("O"),
+                            ["Configuration"] = document.RootElement.Clone()
+                        };
+
+                        return new object[] { record };
+                    }),
+
+
+                PrepareRecordsAsync(
+                    "optional_api_responses",
+                    () => optionalApiRecords),
+
+                PrepareRecordsAsync(
+                    "timecard_punch_status",
+                    () => BigQueryRecordMapper
+                        .MapTimecardPunchStatus(
+                            punchStatus)),
+
+                PrepareRecordsAsync(
+                    "timeoff_requests",
+                    () => BigQueryRecordMapper
+                        .MapTimeoffRequests(
+                            timeoffRequests.Results)),
+
+                PrepareRecordsAsync(
+                    "timeoff_request_categories",
+                    () => BigQueryRecordMapper
+                        .MapTimeoffRequestCategories(
+                            categories))
+            };
+
+        if (historicalCoverageWarning == null)
+        {
+            preparationTasks.AddRange(
+                new Task[]
+                {
+                    PrepareRecordsAsync(
+                        "timecards",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryRecordMapper
+                                .MapTimecards(period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_dates",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryTimecardRecordMapper
+                                .MapTimecardDates(
+                                    period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_lines",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryTimecardRecordMapper
+                                .MapTimecardLines(
+                                    period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_line_variables",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryTimecardVariableMapper
+                                .MapTimecardLineVariables(
+                                    period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_line_edits",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryTimecardRecordMapper
+                                .MapTimecardLineEdits(
+                                    period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_line_edit_variables",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryTimecardVariableMapper
+                                .MapTimecardLineEditVariables(
+                                    period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_summary_categories",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryTimecardRecordMapper
+                                .MapTimecardSummaryCategories(
+                                    period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_notifications",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryTimecardRecordMapper
+                                .MapTimecardNotifications(
+                                    period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_approvals",
+                        () => timecardPeriods.SelectMany(period =>
+                            BigQueryTimecardApprovalMapper
+                                .MapTimecardApprovals(
+                                    period))),
+
+                    PrepareRecordsAsync(
+                        "timecard_summary",
+                        () => summaryPeriods.SelectMany(period =>
+                            BigQueryRecordMapper
+                                .MapTimecardSummary(
+                                    period)))
+                });
+        }
+
+        Task allPreparations =
+            Task.WhenAll(preparationTasks);
 
         try
         {
-            await allUploads;
+            await allPreparations;
         }
         catch
         {
-            // Task.WhenAll waits until every scheduled task
-            // reaches a terminal state, including failed tasks.
-
-            var failures = allUploads.Exception?
-                .Flatten()
-                .InnerExceptions;
+            var failures =
+                allPreparations.Exception?
+                    .Flatten()
+                    .InnerExceptions;
 
             if (failures != null)
             {
                 foreach (var failure in failures)
                 {
-                    Console.Error.WriteLine(failure.ToString());
+                    Console.Error.WriteLine(
+                        failure.ToString());
                 }
             }
 
-            currentOperation = "PARALLEL BIGQUERY UPLOAD FAILURE";
+            currentOperation =
+                "SHARED BIGQUERY PREPARATION FAILURE";
 
             throw new InvalidOperationException(
-                $"One or more BigQuery uploads failed for site {siteId}.",
-                allUploads.Exception);
+                $"One or more record preparations failed " +
+                $"for site {siteId}.",
+                allPreparations.Exception);
         }
 
 
-// =================================================
-// UPLOAD API RESPONSE METADATA
-// =================================================
+        // =================================================
+        // PREPARE API RESPONSE METADATA
+        // =================================================
 
-        currentOperation = "MAP api_response_metadata";
+        currentOperation =
+            "MAP api_response_metadata";
 
-        var metadata = BigQueryUploader.CollectMetadata(
-            groups,
-            rules,
-            logins,
-            employees,
-            timecardPeriods,
-            punchStatus,
-            summaryPeriods,
-            timeoffRequests,
-            categories);
+        var metadata =
+            BigQueryUploader.CollectMetadata(
+                groups,
+                rules,
+                logins,
+                employees,
+                timecardPeriods,
+                punchStatus,
+                summaryPeriods,
+                timeoffRequests,
+                categories);
 
-        currentOperation = "UPLOAD api_response_metadata";
+        currentOperation =
+            "PREPARE api_response_metadata";
 
-        await UploadRecordsAsync(
+        await PrepareRecordsAsync(
             "api_response_metadata",
             () => metadata);
 
 
-// =================================================
-// VERIFY SITE UPLOAD COMPLETENESS
-// =================================================
+        // =================================================
+        // VERIFY SITE PREPARATION COMPLETENESS
+        // =================================================
 
-        if (historicalCoverageWarning != null)
-        {
-            currentOperation = "HISTORICAL COVERAGE UNVERIFIED";
-            uploadStopwatch.Stop();
+        currentOperation =
+            "VERIFY SITE PREPARATION COMPLETENESS";
 
-            Console.Error.WriteLine(
-                $"Site {siteId}: Partial ingestion completed. " +
-                $"{tablesCompleted}/{tablesExpected} tables tracked. " +
-                $"{recordsUploaded:N0} records uploaded.");
-
-            // Existing failure handler persists the reason and keeps
-            // the site eligible for recovery rather than marking it complete.
-            throw new InvalidOperationException(historicalCoverageWarning);
-        }
-
-        currentOperation = "VERIFY SITE UPLOAD COMPLETENESS";
-
-        if (tablesCompleted != tablesExpected)
+        if (expectedRecordCounts.Count != tablesExpected)
         {
             throw new InvalidOperationException(
                 $"Site {siteId}: Expected {tablesExpected} " +
-                $"completed tables, but found {tablesCompleted}.");
+                $"prepared tables, but found " +
+                $"{expectedRecordCounts.Count}.");
         }
 
-        uploadStopwatch.Stop();
+        // =========================================================
+// COMMIT FULLY PREPARED SITE TO SHARED BATCH PROCESSOR
+// =========================================================
+
+        if (stagedSiteRecords.Count != tablesExpected)
+        {
+            throw new InvalidOperationException(
+                $"Site {siteId}: Expected {tablesExpected} staged tables, " +
+                $"but found {stagedSiteRecords.Count}.");
+        }
+
+        foreach (string tableId in stagedSiteRecords.Keys
+                     .OrderBy(value => value, StringComparer.Ordinal))
+        {
+            await sharedBatchProcessor.AddRecordsAsync(
+                tableId,
+                siteId,
+                stagedSiteRecords[tableId]);
+        }
+
+        stagedSiteRecords.Clear();
 
         Console.WriteLine(
-            $"Site {siteId}: Total BigQuery upload duration: " +
-            $"{uploadStopwatch.Elapsed.TotalSeconds:N2} seconds.");
+            $"Site {siteId}: All {tablesExpected} tables committed " +
+            "to shared batch processing.");
+
+
+        preparationStopwatch.Stop();
+
+        var preparedSiteState =
+            new PreparedSiteState(
+                siteId,
+                siteStartedAt,
+                capturedAtUtc
+                ?? throw new InvalidOperationException(
+                    "Site capture timestamp is missing."),
+                expectedRecordCounts,
+                tableStartedAtUtc);
+
+        if (!preparedSites.TryAdd(
+                siteId,
+                preparedSiteState))
+        {
+            throw new InvalidOperationException(
+                $"Site {siteId} was prepared more than once.");
+        }
 
         Console.WriteLine(
-            $"Site {siteId}: Tables completed: " +
-            $"{tablesCompleted}/{tablesExpected}");
-
-        // =================================================
-        // RECORD SUCCESSFUL COMPLETION
-        // =================================================
-
-        currentOperation = "RECORD COMPLETED";
-
-        await BigQueryIngestionTracker.RecordStatusAsync(
-            bigQueryClient,
-            runId,
-            siteId,
-            snapshotTime,
-            siteStartedAt,
-            "COMPLETED",
-            completedAt: DateTimeOffset.UtcNow,
-            recordsUploaded: recordsUploaded,
-            siteAttemptNumber: 1,
-            capturedAtUtc: capturedAtUtc,
-            recoveryRequired: false,
-            tablesCompleted: tablesCompleted,
-            tablesExpected: tablesExpected);
-
-        Interlocked.Increment(ref successfulSites);
+            $"Site {siteId}: Shared-batch preparation " +
+            $"completed in " +
+            $"{preparationStopwatch.Elapsed.TotalSeconds:N2} " +
+            "seconds.");
 
         Console.WriteLine(
-            $"Completed site {siteId}");
+            $"Site {siteId}: Tables prepared: " +
+            $"{expectedRecordCounts.Count}/" +
+            $"{tablesExpected}");
 
         Console.WriteLine(
-            $"Records uploaded: {recordsUploaded:N0}");
+            $"Prepared site {siteId} " +
+            "for shared batch upload.");
     }
     catch (Exception ex)
     {
-        // =================================================
-        // HANDLE MIGRATION FAILURE
-        // =================================================
+        Interlocked.Increment(
+            ref failedSites);
 
-        Interlocked.Increment(ref failedSites);
+        failedSiteIds.TryAdd(siteId, 0);
 
         Console.Error.WriteLine();
 
@@ -1359,15 +1730,7 @@ async Task ProcessSiteAsync(string siteId, int i)
             $"Failed operation: {currentOperation}");
 
         Console.Error.WriteLine(
-            $"Records uploaded before failure: " +
-            $"{recordsUploaded:N0}");
-
-        Console.Error.WriteLine(ex.ToString());
-
-
-        // =================================================
-        // RECORD FAILURE IN BIGQUERY
-        // =================================================
+            ex.ToString());
 
         try
         {
@@ -1378,43 +1741,59 @@ async Task ProcessSiteAsync(string siteId, int i)
                 snapshotTime,
                 siteStartedAt,
                 "FAILED",
-                completedAt: DateTimeOffset.UtcNow,
-                failedEndpoint: currentOperation,
-                errorMessage: ex.Message,
-                recordsUploaded: recordsUploaded,
+                completedAt:
+                DateTimeOffset.UtcNow,
+                failedEndpoint:
+                currentOperation,
+                errorMessage:
+                ex.Message,
+                recordsUploaded: 0,
                 siteAttemptNumber: 1,
-                capturedAtUtc: capturedAtUtc,
+                capturedAtUtc:
+                capturedAtUtc,
                 recoveryRequired: true,
-                recoveryReason: currentOperation,
-                tablesCompleted: tablesCompleted,
-                tablesExpected: tablesExpected);
+                recoveryReason:
+                currentOperation,
+                tablesCompleted: 0,
+                tablesExpected:
+                tablesExpected);
         }
         catch (Exception trackingException)
         {
             Console.Error.WriteLine(
-                $"Unable to record failure for site {siteId}");
+                $"Unable to record failure " +
+                $"for site {siteId}");
 
             Console.Error.WriteLine(
                 trackingException.ToString());
         }
     }
-    finally
-    {
-        Interlocked.Add(ref totalRecordsUploaded, recordsUploaded);
-    }
 }
 
-// Process bounded waves. All site tasks in a wave settle before
-// persisting a consistent migration-level progress snapshot.
-for (int offset = 0; offset < sitesToProcess; offset += maxConcurrentSites)
+
+// =========================================================
+// PROCESS BOUNDED SITE WAVES
+// =========================================================
+
+for (int offset = 0;
+     offset < sitesToProcess;
+     offset += maxConcurrentSites)
 {
-    int count = Math.Min(maxConcurrentSites, sitesToProcess - offset);
-    var siteTasks = new Task[count];
+    int count = Math.Min(
+        maxConcurrentSites,
+        sitesToProcess - offset);
+
+    var siteTasks =
+        new Task[count];
 
     for (int j = 0; j < count; j++)
     {
         int index = offset + j;
-        siteTasks[j] = ProcessSiteAsync(selectedSiteIds[index], index);
+
+        siteTasks[j] =
+            ProcessSiteAsync(
+                selectedSiteIds[index],
+                index);
     }
 
     await Task.WhenAll(siteTasks);
@@ -1430,25 +1809,446 @@ for (int offset = 0; offset < sitesToProcess; offset += maxConcurrentSites)
             testMode,
             testSiteId,
             selectedSiteIds,
-            completedSites: successfulSites,
-            failedSites: failedSites,
-            totalRecordsUploaded: totalRecordsUploaded);
+            completedSites:
+            successfulSites,
+            failedSites:
+            failedSites,
+            totalRecordsUploaded:
+            totalRecordsUploaded);
     }
 }
+
+
+// =========================================================
+// COMPLETE SHARED BATCH PREPARATION
+// =========================================================
+
+IReadOnlyList<BigQueryBatchManifest>
+    preparedManifests =
+        await sharedBatchProcessor.CompleteAsync();
+
+Console.WriteLine();
+
+Console.WriteLine(
+    $"Prepared shared BigQuery batches: " +
+    $"{preparedManifests.Count:N0}");
+
+foreach (BigQueryBatchManifest manifest
+         in preparedManifests)
+{
+    await RecordBatchManifestAsync(
+        manifest);
+}
+
+var terminalManifests =
+    new ConcurrentDictionary<
+        Guid,
+        BigQueryBatchManifest>();
+
+var batchUploadErrors =
+    new ConcurrentQueue<Exception>();
+
+
+// =========================================================
+// UPLOAD PREPARED SHARED BATCHES
+// =========================================================
+
+if (failedSites == 0)
+{
+    using var batchUploadSemaphore =
+        new SemaphoreSlim(
+            maxConcurrentBigQueryUploads,
+            maxConcurrentBigQueryUploads);
+
+    async Task UploadPreparedBatchAsync(
+        BigQueryBatchManifest plannedManifest)
+    {
+        await batchUploadSemaphore.WaitAsync();
+
+        try
+        {
+            BigQueryBatchManifest terminalManifest =
+                await batchUploadCoordinator.UploadAsync(
+                    bigQueryClient,
+                    runId,
+                    plannedManifest.BatchId);
+
+            terminalManifests[
+                    plannedManifest.BatchId] =
+                terminalManifest;
+
+            await RecordBatchManifestAsync(
+                terminalManifest);
+
+            if (terminalManifest.Status !=
+                BigQueryBatchStatus.Committed)
+            {
+                throw new InvalidOperationException(
+                    $"Batch " +
+                    $"{plannedManifest.BatchId:N} " +
+                    $"finished with status " +
+                    $"{terminalManifest.Status}.");
+            }
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                BigQueryBatchManifest? latestManifest =
+                    await batchManifestStore.LoadAsync(
+                        runId,
+                        plannedManifest.BatchId,
+                        CancellationToken.None);
+
+                if (latestManifest != null)
+                {
+                    terminalManifests[
+                            plannedManifest.BatchId] =
+                        latestManifest;
+
+                    await RecordBatchManifestAsync(
+                        latestManifest);
+                }
+            }
+            catch (Exception trackingException)
+            {
+                Console.Error.WriteLine(
+                    $"Unable to persist terminal state " +
+                    $"for batch " +
+                    $"{plannedManifest.BatchId:N}: " +
+                    trackingException);
+            }
+
+            batchUploadErrors.Enqueue(
+                new InvalidOperationException(
+                    $"Shared BigQuery batch " +
+                    $"{plannedManifest.BatchId:N} failed.",
+                    ex));
+        }
+        finally
+        {
+            batchUploadSemaphore.Release();
+        }
+    }
+
+    await Task.WhenAll(
+        preparedManifests.Select(
+            UploadPreparedBatchAsync));
+}
+else
+{
+    Console.Error.WriteLine(
+        "Shared batch uploads were skipped because " +
+        "one or more sites failed during record preparation.");
+}
+
+bool uploadsSkipped =
+    failedSites > 0;
+
+
+// =========================================================
+// FINALIZE SITE AND TABLE TRACKING
+// =========================================================
+
+foreach (string siteId in selectedSiteIds)
+{
+    if (!preparedSites.TryGetValue(
+            siteId,
+            out PreparedSiteState? siteState))
+    {
+        // The site-level failure handler already
+        // recorded this site.
+        continue;
+    }
+
+    long siteRecordsUploaded = 0;
+    int siteTablesCompleted = 0;
+
+    bool siteUploadFailed =
+        uploadsSkipped;
+
+    foreach (string tableId
+             in tableRecordCounts.Keys)
+    {
+        DateTimeOffset tableStartedAt =
+            siteState.TableStartedAtUtc.TryGetValue(
+                tableId,
+                out DateTimeOffset recordedTableStart)
+                ? recordedTableStart
+                : siteState.SiteStartedAtUtc;
+
+        if (!siteState.ExpectedRecordCounts.TryGetValue(
+                tableId,
+                out long expectedRecordCount))
+        {
+            siteUploadFailed = true;
+
+            await BigQueryTableIngestionTracker
+                .RecordStatusAsync(
+                    bigQueryClient,
+                    runId,
+                    siteId,
+                    snapshotTime,
+                    siteState.CapturedAtUtc,
+                    tableId,
+                    tableStartedAt,
+                    "FAILED",
+                    expectedRecordCount: null,
+                    uploadedRecordCount: null,
+                    completedAt:
+                    DateTimeOffset.UtcNow,
+                    errorMessage:
+                    "The site did not prepare this table.");
+
+            continue;
+        }
+
+        BigQueryBatchManifest[]
+            contributingManifests =
+                preparedManifests
+                    .Where(manifest =>
+                        string.Equals(
+                            manifest.TableId,
+                            tableId,
+                            StringComparison.Ordinal) &&
+                        manifest.SiteRecordCounts
+                            .ContainsKey(siteId))
+                    .ToArray();
+
+        long plannedSiteRecordCount =
+            contributingManifests.Sum(manifest =>
+                manifest.SiteRecordCounts[siteId]);
+
+        BigQueryBatchManifest[]
+            terminalContributions =
+                contributingManifests
+                    .Select(manifest =>
+                        terminalManifests.TryGetValue(
+                            manifest.BatchId,
+                            out BigQueryBatchManifest?
+                                terminal)
+                            ? terminal
+                            : manifest)
+                    .ToArray();
+
+        long committedSiteRecordCount =
+            terminalContributions
+                .Where(manifest =>
+                    manifest.Status ==
+                    BigQueryBatchStatus.Committed)
+                .Sum(manifest =>
+                    manifest.SiteRecordCounts[siteId]);
+
+        string tableStatus;
+        long? uploadedRecordCount;
+        string? tableError = null;
+
+        if (expectedRecordCount == 0 &&
+            contributingManifests.Length == 0)
+        {
+            tableStatus = "EMPTY";
+            uploadedRecordCount = 0;
+            siteTablesCompleted++;
+        }
+        else if (plannedSiteRecordCount !=
+                 expectedRecordCount)
+        {
+            tableStatus = "UNKNOWN";
+
+            uploadedRecordCount =
+                committedSiteRecordCount > 0
+                    ? committedSiteRecordCount
+                    : null;
+
+            tableError =
+                "Prepared batch contributions do not match " +
+                "the site's expected record count.";
+
+            siteUploadFailed = true;
+        }
+        else if (terminalContributions.All(manifest =>
+                     manifest.Status ==
+                     BigQueryBatchStatus.Committed))
+        {
+            tableStatus = "COMPLETED";
+            uploadedRecordCount =
+                expectedRecordCount;
+
+            siteTablesCompleted++;
+        }
+        else
+        {
+            tableStatus = "UNKNOWN";
+
+            uploadedRecordCount =
+                committedSiteRecordCount > 0
+                    ? committedSiteRecordCount
+                    : null;
+
+            tableError = uploadsSkipped
+                ? "Batch upload was skipped because site " +
+                  "preparation failed elsewhere in the run."
+                : "One or more contributing shared batches " +
+                  "did not reach Committed status.";
+
+            siteUploadFailed = true;
+        }
+
+        siteRecordsUploaded +=
+            committedSiteRecordCount;
+
+        tableRecordCounts[tableId] +=
+            committedSiteRecordCount;
+
+        BigQueryBatchManifest? singleManifest =
+            terminalContributions.Length == 1
+                ? terminalContributions[0]
+                : null;
+
+        await BigQueryTableIngestionTracker
+            .RecordStatusAsync(
+                bigQueryClient,
+                runId,
+                siteId,
+                snapshotTime,
+                siteState.CapturedAtUtc,
+                tableId,
+                tableStartedAt,
+                tableStatus,
+                siteAttemptNumber: 1,
+                uploadAttemptNumber: 1,
+                expectedRecordCount:
+                expectedRecordCount,
+                uploadedRecordCount:
+                uploadedRecordCount,
+                bigQueryJobId:
+                singleManifest?.BigQueryJobId,
+                bigQueryJobProjectId:
+                singleManifest?.BigQueryJobProjectId,
+                bigQueryJobLocation:
+                singleManifest?.BigQueryJobLocation,
+                completedAt:
+                DateTimeOffset.UtcNow,
+                errorMessage:
+                tableError);
+    }
+
+    Interlocked.Add(
+        ref totalRecordsUploaded,
+        siteRecordsUploaded);
+
+    if (!siteUploadFailed &&
+        siteTablesCompleted ==
+        tableRecordCounts.Count)
+    {
+        await BigQueryIngestionTracker.RecordStatusAsync(
+            bigQueryClient,
+            runId,
+            siteId,
+            snapshotTime,
+            siteState.SiteStartedAtUtc,
+            "COMPLETED",
+            completedAt:
+            DateTimeOffset.UtcNow,
+            recordsUploaded:
+            siteRecordsUploaded,
+            siteAttemptNumber: 1,
+            capturedAtUtc:
+            siteState.CapturedAtUtc,
+            recoveryRequired: false,
+            tablesCompleted:
+            siteTablesCompleted,
+            tablesExpected:
+            tableRecordCounts.Count);
+
+        Interlocked.Increment(
+            ref successfulSites);
+
+        Console.WriteLine(
+            $"Completed site {siteId}");
+
+        Console.WriteLine(
+            $"Records uploaded: " +
+            $"{siteRecordsUploaded:N0}");
+    }
+    else
+    {
+        await BigQueryIngestionTracker.RecordStatusAsync(
+            bigQueryClient,
+            runId,
+            siteId,
+            snapshotTime,
+            siteState.SiteStartedAtUtc,
+            "FAILED",
+            completedAt:
+            DateTimeOffset.UtcNow,
+            failedEndpoint:
+            "SHARED BIGQUERY BATCH UPLOADS",
+            errorMessage:
+            "One or more shared BigQuery batches " +
+            "were not committed.",
+            recordsUploaded:
+            siteRecordsUploaded,
+            siteAttemptNumber: 1,
+            capturedAtUtc:
+            siteState.CapturedAtUtc,
+            recoveryRequired: true,
+            recoveryReason:
+            "SHARED BIGQUERY BATCH UPLOADS",
+            tablesCompleted:
+            siteTablesCompleted,
+            tablesExpected:
+            tableRecordCounts.Count);
+
+        Interlocked.Increment(
+            ref failedSites);
+
+        Console.Error.WriteLine(
+            $"Shared batch upload failed " +
+            $"for site {siteId}.");
+    }
+}
+
+if (!batchUploadErrors.IsEmpty)
+{
+    Console.Error.WriteLine();
+
+    Console.Error.WriteLine(
+        $"Shared batch upload errors: " +
+        $"{batchUploadErrors.Count:N0}");
+
+    foreach (Exception error
+             in batchUploadErrors)
+    {
+        Console.Error.WriteLine(
+            error.ToString());
+    }
+}
+
+
+// =========================================================
+// RECORD FINAL MIGRATION STATUS
+// =========================================================
 
 await BigQueryMigrationTracker.RecordStatusAsync(
     bigQueryClient,
     runId,
     snapshotTime,
     snapshotTime,
-    failedSites == 0 ? "COMPLETED" : "COMPLETED_WITH_ERRORS",
+    status: failedSites == 0 && batchUploadErrors.IsEmpty
+        ? "COMPLETED"
+        : "COMPLETED_WITH_ERRORS",
     testMode,
     testSiteId,
     selectedSiteIds,
-    completedSites: successfulSites,
-    failedSites: failedSites,
-    totalRecordsUploaded: totalRecordsUploaded,
-    completedAt: DateTimeOffset.UtcNow);
+    completedSites:
+    successfulSites,
+    failedSites:
+    failedSites,
+    totalRecordsUploaded:
+    totalRecordsUploaded,
+    completedAt:
+    DateTimeOffset.UtcNow);
 
 
 // =========================================================
@@ -1457,16 +2257,23 @@ await BigQueryMigrationTracker.RecordStatusAsync(
 
 Console.WriteLine();
 
-Console.WriteLine("========================================");
-Console.WriteLine("SWIPECLOCK MIGRATION SUMMARY");
-Console.WriteLine("========================================");
+Console.WriteLine(
+    "========================================");
 
-Console.WriteLine($"Run ID: {runId}");
+Console.WriteLine(
+    "SWIPECLOCK MIGRATION SUMMARY");
+
+Console.WriteLine(
+    "========================================");
+
+Console.WriteLine(
+    $"Run ID: {runId}");
 
 Console.WriteLine(
     $"Snapshot timestamp: {snapshotTime:O}");
 
-Console.WriteLine($"Test mode: {testMode}");
+Console.WriteLine(
+    $"Test mode: {testMode}");
 
 Console.WriteLine(
     $"Available sites: {siteIds.Count:N0}");
@@ -1481,15 +2288,21 @@ Console.WriteLine(
     $"Failed sites: {failedSites:N0}");
 
 Console.WriteLine(
-    $"Total records uploaded: {totalRecordsUploaded:N0}");
+    $"Total records uploaded: " +
+    $"{totalRecordsUploaded:N0}");
 
 Console.WriteLine(
-    $"Duration: {DateTimeOffset.UtcNow - snapshotTime}");
+    $"Duration: " +
+    $"{DateTimeOffset.UtcNow - snapshotTime}");
 
 
 Console.WriteLine();
-Console.WriteLine("SWIPECLOCK API STATISTICS");
-Console.WriteLine("----------------------------------------");
+
+Console.WriteLine(
+    "SWIPECLOCK API STATISTICS");
+
+Console.WriteLine(
+    "----------------------------------------");
 
 Console.WriteLine(
     $"Maximum concurrent API requests: " +
@@ -1518,30 +2331,100 @@ Console.WriteLine(
 
 Console.WriteLine();
 
-Console.WriteLine("RECORDS UPLOADED BY TABLE");
-Console.WriteLine("----------------------------------------");
+Console.WriteLine(
+    "RECORDS UPLOADED BY TABLE");
+
+Console.WriteLine(
+    "----------------------------------------");
 
 foreach (var table in tableRecordCounts)
 {
     Console.WriteLine(
-        $"{table.Key,-32} {table.Value,10:N0}");
+        $"{table.Key,-32} " +
+        $"{table.Value,10:N0}");
 }
 
-Console.WriteLine("----------------------------------------");
+Console.WriteLine(
+    "----------------------------------------");
 
 Console.WriteLine(
     $"{"TOTAL",-32} " +
     $"{tableRecordCounts.Values.Sum(),10:N0}");
 
-Console.WriteLine("========================================");
+Console.WriteLine(
+    "========================================");
 
-Environment.ExitCode = failedSites > 0 ? 1 : 0;
+Environment.ExitCode =
+    failedSites > 0 ? 1 : 0;
 
-// Specific response condition; not a general API or parsing failure.
-public sealed class MissingCurrentPayPeriodException : Exception
+
+// Specific response condition;
+// not a general API or parsing failure.
+public sealed class MissingCurrentPayPeriodException
+    : Exception
 {
-    public MissingCurrentPayPeriodException(string message)
+    public MissingCurrentPayPeriodException(
+        string message)
         : base(message)
     {
+    }
+}
+
+
+// =============================================================
+// PREPARED SITE STATE
+// =============================================================
+
+public sealed class PreparedSiteState
+{
+    public string SiteId { get; }
+
+    public DateTimeOffset SiteStartedAtUtc { get; }
+
+    public DateTimeOffset CapturedAtUtc { get; }
+
+    public IReadOnlyDictionary<string, long>
+        ExpectedRecordCounts { get; }
+
+    public IReadOnlyDictionary<string, DateTimeOffset>
+        TableStartedAtUtc { get; }
+
+    public PreparedSiteState(
+        string siteId,
+        DateTimeOffset siteStartedAtUtc,
+        DateTimeOffset capturedAtUtc,
+        IReadOnlyDictionary<string, long>
+            expectedRecordCounts,
+        IReadOnlyDictionary<string, DateTimeOffset>
+            tableStartedAtUtc)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(
+            siteId);
+
+        ArgumentNullException.ThrowIfNull(
+            expectedRecordCounts);
+
+        ArgumentNullException.ThrowIfNull(
+            tableStartedAtUtc);
+
+        SiteId = siteId;
+
+        SiteStartedAtUtc =
+            siteStartedAtUtc;
+
+        CapturedAtUtc =
+            capturedAtUtc;
+
+        ExpectedRecordCounts =
+            expectedRecordCounts.ToDictionary(
+                entry => entry.Key,
+                entry => entry.Value,
+                StringComparer.Ordinal);
+
+        TableStartedAtUtc =
+            tableStartedAtUtc.ToDictionary(
+                entry => entry.Key,
+                entry => entry.Value,
+                StringComparer.Ordinal);
     }
 }

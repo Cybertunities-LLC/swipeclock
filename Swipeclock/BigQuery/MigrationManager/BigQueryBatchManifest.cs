@@ -11,8 +11,7 @@ public sealed class BigQueryBatchManifest
 
     public int UploadAttemptNumber { get; init; } = 1;
 
-    public IReadOnlyDictionary<string, long> SiteRecordCounts
-    { get; init; } = new Dictionary<string, long>();
+    public IReadOnlyDictionary<string, long> SiteRecordCounts { get; init; } = new Dictionary<string, long>();
 
     public long ExpectedRecordCount { get; init; }
 
@@ -23,6 +22,20 @@ public sealed class BigQueryBatchManifest
     public string PayloadHash { get; init; } = string.Empty;
 
     public string? PayloadLocation { get; init; }
+
+    // =========================================================
+// CLOUD RECOVERY STORAGE
+// =========================================================
+
+    public string? CloudPayloadBucket { get; init; }
+
+    public string? CloudPayloadObject { get; init; }
+
+    public long? CloudPayloadGeneration { get; init; }
+
+    public string? CloudManifestObject { get; init; }
+
+    public long? CloudManifestGeneration { get; init; }
 
     public string BigQueryJobId { get; init; } = string.Empty;
 
