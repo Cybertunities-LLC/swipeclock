@@ -356,6 +356,53 @@ public sealed class BigQueryBatchManifestStore
     }
 
     // =========================================================
+    // REPLACE LOCAL CACHE FROM AUTHORITATIVE CLOUD STATE
+    // =========================================================
+
+    public async Task<string> ReplaceAsync(
+        BigQueryBatchManifest manifest,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        ValidateManifest(manifest);
+
+        await BigQueryBatchPayloadWriter.VerifyPayloadAsync(
+            manifest,
+            cancellationToken);
+
+        string manifestPath = GetManifestPath(
+            manifest.RunId,
+            manifest.BatchId);
+
+        string directory = Path.GetDirectoryName(manifestPath) ??
+            throw new InvalidOperationException(
+                "Unable to determine manifest directory.");
+
+        Directory.CreateDirectory(directory);
+
+        string temporaryPath = manifestPath + "." +
+            Guid.NewGuid().ToString("N") + ".tmp";
+
+        try
+        {
+            string json = JsonSerializer.Serialize(manifest, JsonOptions);
+            await File.WriteAllTextAsync(
+                temporaryPath,
+                json,
+                new UTF8Encoding(false),
+                cancellationToken);
+
+            File.Move(temporaryPath, manifestPath, overwrite: true);
+            return manifestPath;
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+                File.Delete(temporaryPath);
+        }
+    }
+
+    // =========================================================
     // VERIFY EXISTING MANIFEST
     // =========================================================
 

@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 
-public sealed class BigQueryBatchManifest
+public sealed record BigQueryBatchManifest
 {
     public Guid RunId { get; init; }
 

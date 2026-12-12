@@ -10,6 +10,8 @@ public sealed class BigQueryBatchManifestStatusManager
 {
     private readonly BigQueryBatchManifestStore _store;
 
+    private readonly BigQueryCloudRecoveryStore _cloudStore;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -27,10 +29,14 @@ public sealed class BigQueryBatchManifestStatusManager
     // =========================================================
 
     public BigQueryBatchManifestStatusManager(
-        BigQueryBatchManifestStore store)
+        BigQueryBatchManifestStore store,
+        BigQueryCloudRecoveryStore cloudStore)
     {
         _store = store ??
                  throw new ArgumentNullException(nameof(store));
+
+        _cloudStore = cloudStore ??
+                      throw new ArgumentNullException(nameof(cloudStore));
     }
 
     // =========================================================
@@ -215,13 +221,32 @@ public sealed class BigQueryBatchManifestStatusManager
         };
 
         // =====================================================
-        // PERSIST STATUS UPDATE
+        // PERSIST AUTHORITATIVE CLOUD UPDATE, THEN LOCAL CACHE
         // =====================================================
 
-        await ReplaceManifestAsync(
-            manifestPath,
-            updated,
+        string cloudObject = current.CloudManifestObject ??
+            throw new InvalidOperationException(
+                "Manifest is missing its cloud object identity.");
+
+        long cloudGeneration = current.CloudManifestGeneration ??
+            await _cloudStore.GetGenerationAsync(
+                cloudObject,
+                cancellationToken);
+
+        string cloudJson = JsonSerializer.Serialize(updated, JsonOptions);
+
+        long newGeneration = await _cloudStore.UpdateJsonAsync(
+            cloudObject,
+            cloudJson,
+            cloudGeneration,
             cancellationToken);
+
+        updated = updated with
+        {
+            CloudManifestGeneration = newGeneration
+        };
+
+        await _store.ReplaceAsync(updated, cancellationToken);
 
         return updated;
     }

@@ -11,44 +11,11 @@ public static class BigQueryDataReset
     public static async Task ClearAllDataAsync(
         BigQueryClient client)
     {
-        Console.WriteLine();
-        Console.WriteLine("========================================");
-        Console.WriteLine("WARNING: CLEARING EXISTING BIGQUERY DATA");
-        Console.WriteLine("========================================");
-
-        Console.WriteLine(
-            $"Project: {BigQueryHelper.ProjectId}");
-
-        Console.WriteLine(
-            $"Dataset: {BigQueryHelper.DatasetId}");
-
-        Console.WriteLine(
-            $"Tables to clear: {TableIds.Count}");
-
-        foreach (string tableId in TableIds)
-        {
-            string fullTableName =
-                $"{BigQueryHelper.ProjectId}." +
-                $"{BigQueryHelper.DatasetId}." +
-                $"{tableId}";
-
-            string sql =
-                $"TRUNCATE TABLE `{fullTableName}`";
-
-            Console.WriteLine(
-                $"Clearing table: {tableId}");
-
-            await client.ExecuteQueryAsync(
-                sql,
-                parameters: null);
-
-            Console.WriteLine(
-                $"Table cleared: {tableId}");
-        }
-
-        Console.WriteLine("========================================");
-        Console.WriteLine("ALL MIGRATION TABLES CLEARED");
-        Console.WriteLine("========================================");
-        Console.WriteLine();
+        ArgumentNullException.ThrowIfNull(client);
+        await Task.CompletedTask;
+        throw new NotSupportedException(
+            "Unscoped TRUNCATE cleanup is disabled. Use " +
+            "BigQueryTestDataCleanupService with explicit test RunIds, " +
+            "a fresh count preview, and short-lived exact confirmation.");
     }
 }

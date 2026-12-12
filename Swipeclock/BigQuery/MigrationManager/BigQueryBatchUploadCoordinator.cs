@@ -15,6 +15,8 @@ public sealed class BigQueryBatchUploadCoordinator
     private readonly BigQueryBatchManifestStatusManager
         _statusManager;
 
+    private readonly BigQueryCloudRecoveryStore _cloudStore;
+
     private readonly string _payloadDirectory;
 
     private readonly string _jobLocation;
@@ -26,6 +28,7 @@ public sealed class BigQueryBatchUploadCoordinator
     public BigQueryBatchUploadCoordinator(
         BigQueryBatchManifestStore manifestStore,
         BigQueryBatchManifestStatusManager statusManager,
+        BigQueryCloudRecoveryStore cloudStore,
         string payloadDirectory,
         string jobLocation)
     {
@@ -36,6 +39,9 @@ public sealed class BigQueryBatchUploadCoordinator
         _statusManager = statusManager ??
                          throw new ArgumentNullException(
                              nameof(statusManager));
+
+        _cloudStore = cloudStore ??
+                      throw new ArgumentNullException(nameof(cloudStore));
 
         ArgumentException.ThrowIfNullOrWhiteSpace(
             payloadDirectory);
@@ -77,11 +83,61 @@ public sealed class BigQueryBatchUploadCoordinator
                 uploadAttemptNumber: 1,
                 cancellationToken: cancellationToken);
 
+        string payloadObject =
+            BigQueryCloudRecoveryStore.GetPayloadObjectName(
+                runId,
+                batchId);
+
+        CloudObjectWriteResult payloadWrite =
+            await _cloudStore.EnsureImmutableAsync(
+                manifest.PayloadLocation!,
+                payloadObject,
+                "application/x-ndjson",
+                manifest.PayloadHash,
+                cancellationToken);
+
+        string manifestObject =
+            BigQueryCloudRecoveryStore.GetManifestObjectName(
+                runId,
+                batchId);
+
+        manifest = manifest with
+        {
+            CloudPayloadBucket =
+                BigQueryCloudRecoveryStore.BucketName,
+            CloudPayloadObject = payloadObject,
+            CloudPayloadGeneration = payloadWrite.Generation,
+            CloudManifestObject = manifestObject,
+            CloudManifestGeneration = null
+        };
+
         // =====================================================
         // PERSIST MANIFEST
         // =====================================================
 
-        await _manifestStore.SaveAsync(
+        string manifestPath = await _manifestStore.SaveAsync(
+            manifest,
+            cancellationToken);
+
+        string manifestSha256 =
+            await BigQueryCloudRecoveryStore.ComputeSha256Async(
+                manifestPath,
+                cancellationToken);
+
+        CloudObjectWriteResult manifestWrite =
+            await _cloudStore.EnsureImmutableAsync(
+                manifestPath,
+                manifestObject,
+                "application/json",
+                manifestSha256,
+                cancellationToken);
+
+        manifest = manifest with
+        {
+            CloudManifestGeneration = manifestWrite.Generation
+        };
+
+        await _manifestStore.ReplaceAsync(
             manifest,
             cancellationToken);
 
@@ -195,12 +251,17 @@ public sealed class BigQueryBatchUploadCoordinator
             manifest,
             cancellationToken);
 
-// Confirm the batch has not already been submitted.
-        if (manifest.Status != BigQueryBatchStatus.Planned)
+// Only states that can safely reuse the deterministic job ID
+// may enter the upload path. Committed/Verified batches are
+// terminal and Failed batches require explicit investigation.
+        if (manifest.Status is not (
+                BigQueryBatchStatus.Planned or
+                BigQueryBatchStatus.Submitted or
+                BigQueryBatchStatus.Unknown))
         {
             throw new InvalidOperationException(
                 $"Batch {batchId:N} is {manifest.Status}. " +
-                "Recovery reconciliation is required.");
+                "It cannot be submitted automatically.");
         }
 
         Console.WriteLine(
@@ -210,15 +271,6 @@ public sealed class BigQueryBatchUploadCoordinator
         // =====================================================
         // VALIDATE SUBMISSION STATE
         // =====================================================
-
-        if (manifest.Status != BigQueryBatchStatus.Planned)
-        {
-            throw new InvalidOperationException(
-                $"Batch {batchId} has status {manifest.Status}. " +
-                "Only Planned batches may be submitted. " +
-                "Use recovery and reconciliation for " +
-                "previously submitted or uncertain batches.");
-        }
 
         if (!string.Equals(
                 manifest.BigQueryJobLocation,
@@ -275,12 +327,15 @@ public sealed class BigQueryBatchUploadCoordinator
         // A Submitted manifest does not prove that BigQuery
         // accepted the job.
 
-        manifest = await _statusManager.TransitionAsync(
-            runId,
-            batchId,
-            BigQueryBatchStatus.Planned,
-            BigQueryBatchStatus.Submitted,
-            cancellationToken: cancellationToken);
+        if (manifest.Status == BigQueryBatchStatus.Planned)
+        {
+            manifest = await _statusManager.TransitionAsync(
+                runId,
+                batchId,
+                BigQueryBatchStatus.Planned,
+                BigQueryBatchStatus.Submitted,
+                cancellationToken: cancellationToken);
+        }
 
         // =====================================================
         // SUBMIT DETERMINISTIC BIGQUERY LOAD JOB
@@ -315,15 +370,18 @@ public sealed class BigQueryBatchUploadCoordinator
 
             try
             {
-                await _statusManager.TransitionAsync(
-                    runId,
-                    batchId,
-                    BigQueryBatchStatus.Submitted,
-                    BigQueryBatchStatus.Unknown,
-                    errorMessage:
-                    "BigQuery upload outcome is uncertain: " +
-                    ex.Message,
-                    cancellationToken: CancellationToken.None);
+                if (manifest.Status == BigQueryBatchStatus.Submitted)
+                {
+                    await _statusManager.TransitionAsync(
+                        runId,
+                        batchId,
+                        BigQueryBatchStatus.Submitted,
+                        BigQueryBatchStatus.Unknown,
+                        errorMessage:
+                        "BigQuery upload outcome is uncertain: " +
+                        ex.Message,
+                        cancellationToken: CancellationToken.None);
+                }
             }
             catch (Exception trackingException)
             {
@@ -413,7 +471,7 @@ public sealed class BigQueryBatchUploadCoordinator
         return await _statusManager.TransitionAsync(
             runId,
             batchId,
-            BigQueryBatchStatus.Submitted,
+            manifest.Status,
             BigQueryBatchStatus.Committed,
             uploadedRecordCount:
             result.UploadedRecordCount.Value,

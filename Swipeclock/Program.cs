@@ -1,3 +1,4 @@
+
 using System.Threading;
 using System.Collections.Concurrent;
 using System.Net.Http.Headers;
@@ -20,8 +21,43 @@ using var executionLogger =
 // EXECUTION MODE
 // =========================================================
 
-MigrationExecutionMode executionMode =
-    MigrationExecutionMode.Migration;
+MigrationExecutionMode executionMode = MigrationExecutionMode.None;
+
+bool authorizeNewRun =
+    args.Any(arg => string.Equals(
+        arg,
+        "--new-run",
+        StringComparison.OrdinalIgnoreCase));
+
+if (authorizeNewRun &&
+    executionMode != MigrationExecutionMode.Migration)
+{
+    throw new InvalidOperationException(
+        "--new-run is only valid with --mode=Migration.");
+}
+
+string? modeText = args
+    .FirstOrDefault(value =>
+        value.StartsWith("--mode=", StringComparison.OrdinalIgnoreCase))?.Split('=', 2)[1];
+
+if (modeText == null)
+{
+    int modeIndex = Array.FindIndex(
+        args,
+        value => string.Equals(
+            value,
+            "--mode",
+            StringComparison.OrdinalIgnoreCase));
+
+    if (modeIndex >= 0 && modeIndex + 1 < args.Length)
+        modeText = args[modeIndex + 1];
+}
+
+if (modeText != null &&
+    !Enum.TryParse(modeText, ignoreCase: true, out executionMode))
+{
+    throw new ArgumentException($"Unsupported --mode value '{modeText}'.");
+}
 
 Console.WriteLine($"Execution mode: {executionMode}");
 
@@ -149,7 +185,15 @@ switch (executionMode)
 
 bool testMode = true;
 
-// WARNING: Deletes all existing migration records.
+// Hard safety gates. These are intentionally compile-time false in this
+// recovery package. Test-mode migration/recovery can be exercised, but a
+// source edit and review are required before any production migration or
+// destructive cleanup can run.
+const bool productionMigrationEnabled = false;
+const bool destructiveCleanupEnabled = false;
+
+// Deprecated compatibility flag. Any true value fails closed;
+// only scoped test-run cleanup is supported.
 bool clearExistingData = false;
 
 // Set to null to select the first testSiteCount distinct sites from the CSV.
@@ -168,7 +212,8 @@ bool retrieveHistoricalData = true;
 // Enable optimized BigQuery tracking writes.
 BigQueryTrackingWriter.UseStreamingInserts = true;
 
-// Safety switch. Keep false until recovery safeguards are complete.
+// Enabled only for the current test-mode recovery path. The independent
+// productionMigrationEnabled gate above remains false.
 bool enableSharedBatchUploads = true;
 
 // Maximum simultaneous BigQuery data uploads.
@@ -189,6 +234,19 @@ if (maxConcurrentBigQueryUploads < 1)
 {
     throw new ArgumentOutOfRangeException(
         nameof(maxConcurrentBigQueryUploads));
+}
+
+if (!testMode && !productionMigrationEnabled)
+{
+    throw new InvalidOperationException(
+        "Production migration is disabled in this recovery package. " +
+        "Keep testMode enabled until recovery validation is complete.");
+}
+
+if (clearExistingData || destructiveCleanupEnabled)
+{
+    throw new InvalidOperationException(
+        "Destructive cleanup is disabled in this recovery package.");
 }
 
 if (!enableSharedBatchUploads)
@@ -317,7 +375,7 @@ if (runEndpointProbe)
 // HISTORICAL PAY PERIOD BOUNDARY DIAGNOSTIC
 // =========================================================
 
-bool runHistoricalBoundaryProbe = true;
+bool runHistoricalBoundaryProbe = false;
 
 if (runHistoricalBoundaryProbe)
 {
@@ -332,6 +390,32 @@ if (runHistoricalBoundaryProbe)
 
     return;
 }
+
+// =========================================================
+// ACQUIRE CROSS-COMPUTER LEASE AND RESOLVE ACTIVE RUN
+// =========================================================
+
+var cloudStorageClient =
+    await GoogleCloudStorageHelper.CreateClientAsync();
+
+await using var distributedLock =
+    await MigrationDistributedLock.AcquireAsync(
+        cloudStorageClient);
+
+var cloudRunStore =
+    new MigrationCloudRunStore(cloudStorageClient);
+
+MigrationCloudRunState runState = await cloudRunStore.GetOrCreateAsync(
+    testMode,
+    testSiteId,
+    selectedSiteIds,
+    authorizeNewRun: authorizeNewRun);
+
+distributedLock.EnsureHeld();
+
+Console.WriteLine(
+    $"Cloud migration run: {runState.RunId:D} " +
+    $"({runState.Phase}, resume {runState.ResumeCount})");
 
 // =========================================================
 // INITIALIZE BIGQUERY CLIENT
@@ -353,7 +437,6 @@ ArgumentException.ThrowIfNullOrWhiteSpace(jobLocation);
 
 Console.WriteLine(
     $"BigQuery job location: {jobLocation}");
-
 
 // =========================================================
 // INITIALIZE EXISTING BIGQUERY TABLES
@@ -532,13 +615,29 @@ Console.WriteLine(
 
 if (clearExistingData)
 {
-    await BigQueryDataReset.ClearAllDataAsync(
-        bigQueryClient);
+    throw new InvalidOperationException(
+        "Unscoped BigQuery reset is disabled. Use " +
+        "BigQueryTestDataCleanupService with explicit test RunIds, " +
+        "a fresh preview, and short-lived confirmation.");
 }
-else
+
+Console.WriteLine(
+    "Unrelated BigQuery records will be preserved.");
+
+// Validate a resumed cloud run against its latest BigQuery control-plane
+// record before writing a new status or touching migration data. The GCS
+// state remains authoritative for the exact RunId and sealed batch set.
+if (runState.ResumeCount > 0 ||
+    runState.Phase == MigrationCloudRunPhase.Uploading)
 {
-    Console.WriteLine(
-        "Data reset disabled. Existing records preserved.");
+    BigQueryMigrationState? persistedMigrationState =
+        await BigQueryMigrationStateReader.GetAsync(
+            bigQueryClient,
+            runState.RunId);
+
+    MigrationStartupRecoveryValidator.Validate(
+        runState,
+        persistedMigrationState);
 }
 
 
@@ -546,10 +645,9 @@ else
 // INITIALIZE MIGRATION RUN
 // =========================================================
 
-DateTimeOffset snapshotTime =
-    DateTimeOffset.UtcNow;
+DateTimeOffset snapshotTime = runState.SnapshotAtUtc;
 
-Guid runId = Guid.NewGuid();
+Guid runId = runState.RunId;
 
 Console.WriteLine(
     $"Migration Run ID: {runId}");
@@ -568,10 +666,11 @@ await BigQueryMigrationTracker.RecordStatusAsync(
     runId,
     snapshotTime,
     snapshotTime,
-    "RUNNING",
+    runState.ResumeCount == 0 ? "RUNNING" : "IN_PROGRESS",
     testMode,
     testSiteId,
-    selectedSiteIds);
+    selectedSiteIds,
+    resumeCount: runState.ResumeCount);
 
 
 // Track successfully uploaded records by table.
@@ -601,16 +700,80 @@ var batchManifestStore =
     new BigQueryBatchManifestStore(
         manifestDirectory);
 
+var cloudRecoveryStore =
+    new BigQueryCloudRecoveryStore(
+        cloudStorageClient);
+
 var batchStatusManager =
     new BigQueryBatchManifestStatusManager(
-        batchManifestStore);
+        batchManifestStore,
+        cloudRecoveryStore);
 
 var batchUploadCoordinator =
     new BigQueryBatchUploadCoordinator(
         batchManifestStore,
         batchStatusManager,
+        cloudRecoveryStore,
         payloadDirectory,
         jobLocation);
+
+if (runState.Phase == MigrationCloudRunPhase.Uploading)
+{
+    Console.WriteLine(
+        "A sealed cloud run was found. Restoring its exact " +
+        "manifest set and resuming deterministic BigQuery jobs.");
+
+    var recoveryManager = new BigQueryCloudRecoveryManager(
+        cloudRecoveryStore,
+        batchManifestStore,
+        payloadDirectory);
+
+    var recoveryOrchestrator = new MigrationRecoveryOrchestrator(
+        recoveryManager,
+        batchManifestStore,
+        batchStatusManager,
+        batchUploadCoordinator);
+
+    IReadOnlyList<BigQueryBatchManifest> recoveredManifests =
+        await recoveryOrchestrator.ResumeSealedRunAsync(
+            bigQueryClient,
+            runState);
+
+    foreach (BigQueryBatchManifest recoveredManifest in recoveredManifests)
+    {
+        await RecordBatchManifestAsync(recoveredManifest);
+    }
+
+    MigrationRecoveryFinalizationResult recoveryResult =
+        await MigrationRecoveryTrackingFinalizer.FinalizeAsync(
+            bigQueryClient,
+            runState,
+            recoveredManifests);
+
+    distributedLock.EnsureHeld();
+
+    await BigQueryMigrationTracker.RecordStatusAsync(
+        bigQueryClient,
+        runId,
+        snapshotTime,
+        snapshotTime,
+        "COMPLETED",
+        testMode,
+        testSiteId,
+        selectedSiteIds,
+        completedSites: recoveryResult.CompletedSites,
+        failedSites: 0,
+        totalRecordsUploaded: recoveryResult.TotalRecordsUploaded,
+        resumeCount: runState.ResumeCount,
+        completedAt: DateTimeOffset.UtcNow);
+
+    runState = await cloudRunStore.MarkCompletedAsync(runState);
+
+    Console.WriteLine(
+        $"Recovered run {runId:D} without creating replacement " +
+        "batch or job identities.");
+    return;
+}
 
 var sharedBatchProcessor =
     new BigQuerySharedBatchProcessor(
@@ -701,7 +864,10 @@ async Task RecordBatchManifestAsync(
     await BigQueryTrackingWriter.WriteAsync(
         bigQueryClient,
         "migration_batch_runs",
-        record);
+        record,
+        logicalRecordId:
+            $"{manifest.RunId:D}|{manifest.BatchId:D}|" +
+            $"{manifest.Status}|{manifest.UploadedRecordCount?.ToString() ?? "null"}");
 }
 
 
@@ -1378,20 +1544,12 @@ async Task ProcessSiteAsync(
 
         if (timecardPeriods.Count > 0)
         {
-            optionalHistoricalStart = DateOnly.Parse(
-                timecardPeriods.First().PayPeriodBeginDate!);
+            optionalHistoricalStart = testMode && testMaxHistoricalPayPeriods.HasValue
+                ? DateOnly.Parse(timecardPeriods.First().PayPeriodBeginDate!)
+                : SwipeclockHistoricalPolicy.EarliestSupportedDate;
 
-            optionalHistoricalEnd = DateOnly.Parse(
-                timecardPeriods.Last().PayPeriodEndDate!);
-        }
-
-        if (!testMode)
-        {
-            throw new InvalidOperationException(
-                "Production optional API historical coverage " +
-                "has not yet been verified. " +
-                "Do not proceed until complete endpoint-specific " +
-                "historical boundaries are established.");
+            optionalHistoricalEnd = DateOnly.FromDateTime(
+                snapshotTime.UtcDateTime);
         }
 
         IReadOnlyList<object> optionalApiRecords =
@@ -1814,7 +1972,9 @@ for (int offset = 0;
             failedSites:
             failedSites,
             totalRecordsUploaded:
-            totalRecordsUploaded);
+            totalRecordsUploaded,
+            resumeCount:
+            runState.ResumeCount);
     }
 }
 
@@ -1838,6 +1998,17 @@ foreach (BigQueryBatchManifest manifest
 {
     await RecordBatchManifestAsync(
         manifest);
+}
+
+if (failedSites == 0)
+{
+    distributedLock.EnsureHeld();
+
+    runState = await cloudRunStore.SealForUploadAsync(
+        runState,
+        preparedManifests
+            .Select(manifest => manifest.BatchId)
+            .ToArray());
 }
 
 var terminalManifests =
@@ -2247,8 +2418,16 @@ await BigQueryMigrationTracker.RecordStatusAsync(
     failedSites,
     totalRecordsUploaded:
     totalRecordsUploaded,
+    resumeCount:
+    runState.ResumeCount,
     completedAt:
     DateTimeOffset.UtcNow);
+
+if (failedSites == 0 && batchUploadErrors.IsEmpty)
+{
+    distributedLock.EnsureHeld();
+    runState = await cloudRunStore.MarkCompletedAsync(runState);
+}
 
 
 // =========================================================

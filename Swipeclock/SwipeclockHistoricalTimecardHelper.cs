@@ -103,13 +103,15 @@ public static class SwipeclockHistoricalTimecardHelper
             }
 
             if (requestedPeriodDate.HasValue &&
-                requestedPeriodDate.Value != periodStart)
+                (requestedPeriodDate.Value < periodStart ||
+                 requestedPeriodDate.Value > periodEnd))
             {
                 throw new InvalidOperationException(
-                    $"Requested pay period " +
+                    $"Requested historical date " +
                     $"{requestedPeriodDate:yyyy-MM-dd}, " +
-                    $"but Swipeclock returned " +
-                    $"{periodStart:yyyy-MM-dd}.");
+                    $"but Swipeclock returned period " +
+                    $"{periodStart:yyyy-MM-dd} through " +
+                    $"{periodEnd:yyyy-MM-dd}.");
             }
 
             if (!visitedPeriods.Add(periodStart))
@@ -157,6 +159,26 @@ public static class SwipeclockHistoricalTimecardHelper
                 break;
             }
 
+            DateOnly apiBoundary =
+                SwipeclockHistoricalPolicy.EarliestSupportedDate;
+
+            if (periodStart <= apiBoundary)
+            {
+                if (periodEnd < apiBoundary)
+                {
+                    throw new InvalidOperationException(
+                        $"Site {siteId}: Swipeclock crossed the " +
+                        $"supported API boundary without returning " +
+                        $"the period containing {apiBoundary:yyyy-MM-dd}.");
+                }
+
+                Console.WriteLine(
+                    $"Site {siteId}: Historical coverage reached " +
+                    $"the supported API boundary " +
+                    $"{apiBoundary:yyyy-MM-dd}.");
+                break;
+            }
+
 
             // =================================================
             // DETERMINE PREVIOUS PAY PERIOD
@@ -187,7 +209,9 @@ public static class SwipeclockHistoricalTimecardHelper
             }
 
             newerPeriodStart = periodStart;
-            requestedPeriodDate = previousPeriodStart;
+            requestedPeriodDate = previousPeriodStart < apiBoundary
+                ? apiBoundary
+                : previousPeriodStart;
         }
 
 

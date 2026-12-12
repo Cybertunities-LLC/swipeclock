@@ -1,4 +1,5 @@
 
+
 using Google.Cloud.BigQuery.V2;
 
 public static class BigQueryMigrationTracker
@@ -89,6 +90,10 @@ public static class BigQueryMigrationTracker
         await BigQueryTrackingWriter.WriteAsync(
             client,
             "migration_runs",
-            record);
+            record,
+            logicalRecordId:
+                $"{runId:D}|{status}|{resumeCount}|" +
+                $"{completedSites}|{failedSites}|{totalRecordsUploaded}|" +
+                $"{errorMessage ?? "null"}");
     }
 }

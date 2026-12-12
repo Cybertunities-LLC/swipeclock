@@ -1,4 +1,5 @@
 
+
 using Google.Cloud.BigQuery.V2;
 
 public static class BigQueryIngestionTracker
@@ -76,6 +77,13 @@ public static class BigQueryIngestionTracker
         await BigQueryTrackingWriter.WriteAsync(
             client,
             "ingestion_runs",
-            record);
+            record,
+            logicalRecordId:
+                $"{runId:D}|{siteId}|{siteAttemptNumber}|{status}|" +
+                $"{tablesCompleted?.ToString() ?? "null"}|" +
+                $"{recordsUploaded?.ToString() ?? "null"}|" +
+                $"{recoveryRequired?.ToString() ?? "null"}|" +
+                $"{failedEndpoint ?? "null"}|" +
+                $"{recoveryReason ?? "null"}|{errorMessage ?? "null"}");
     }
 }

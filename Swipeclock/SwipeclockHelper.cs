@@ -389,7 +389,26 @@ public class SwipeclockHelper
                                ?? "Unknown"}");
                     }
 
-                    response.EnsureSuccessStatusCode();
+
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string errorBody = await response.Content.ReadAsStringAsync();
+                        var exception = new HttpRequestException(
+                            $"Swipeclock API returned HTTP {(int)response.StatusCode}.",
+                            null,
+                            response.StatusCode);
+
+                        if (response.StatusCode == HttpStatusCode.BadRequest &&
+                            errorBody?.Contains(
+                                "No accrual categories have been defined",
+                                StringComparison.OrdinalIgnoreCase) == true)
+                        {
+                            exception.Data["SwipeclockErrorCode"] =
+                                "ACCRUAL_CATEGORIES_NOT_CONFIGURED";
+                        }
+
+                        throw exception;
+                    }
                 }
 
                 /**

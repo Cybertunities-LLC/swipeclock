@@ -12,9 +12,9 @@ public static class BigQueryTableRegistryTest
         // VALIDATE TABLE COUNTS
         // =====================================================
 
-        if (BigQueryTableRegistry.DataTableCount != 18 ||
+        if (BigQueryTableRegistry.DataTableCount != 20 ||
             BigQueryTableRegistry.TrackingTableCount != 4 ||
-            BigQueryTableRegistry.TotalTableCount != 22)
+            BigQueryTableRegistry.TotalTableCount != 24)
         {
             throw new InvalidOperationException(
                 "Unexpected migration table counts.");
@@ -75,7 +75,7 @@ public static class BigQueryTableRegistryTest
         var recordCounts =
             BigQueryTableRegistry.CreateDataTableRecordCounts();
 
-        if (recordCounts.Count != 18 ||
+        if (recordCounts.Count != 20 ||
             recordCounts.Values.Any(count => count != 0) ||
             !BigQueryTableRegistry.DataTableIds.All(
                 recordCounts.ContainsKey))

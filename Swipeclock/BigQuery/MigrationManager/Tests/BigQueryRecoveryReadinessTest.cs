@@ -1,4 +1,3 @@
-
 using Google.Cloud.BigQuery.V2;
 
 public static class BigQueryRecoveryReadinessTest
@@ -64,7 +63,7 @@ public static class BigQueryRecoveryReadinessTest
         // =====================================================
 
         if (plan.Disposition !=
-                BigQuerySiteRecoveryDisposition.RequiresRecovery ||
+            BigQuerySiteRecoveryDisposition.RequiresRecovery ||
             plan.SiteState?.SiteAttemptNumber != 1 ||
             plan.NextSiteAttemptNumber != 2 ||
             plan.CompletedTableCount != 8 ||
@@ -75,6 +74,21 @@ public static class BigQueryRecoveryReadinessTest
             plan.ShouldSkip ||
             plan.IsBlocked)
         {
+            Console.WriteLine(
+                $"Disposition: {plan.Disposition}");
+
+            Console.WriteLine(
+                $"Reason: {plan.Reason}");
+
+            Console.WriteLine(
+                $"Expected tables: {plan.ExpectedTableCount}");
+
+            Console.WriteLine(
+                $"Completed tables: {plan.CompletedTableCount}");
+
+            Console.WriteLine(
+                $"Blocked: {plan.IsBlocked}");
+
             throw new InvalidOperationException(
                 "Unexpected recovery plan after reconciliation.");
         }
@@ -84,10 +98,9 @@ public static class BigQueryRecoveryReadinessTest
         // VALIDATE RECONCILED TABLE
         // =====================================================
 
-        var reconciledTable = plan.TableStates.Single(
-            t => t.TableId == "timecard_line_variables" &&
-                 t.SiteAttemptNumber == 1 &&
-                 t.UploadAttemptNumber == 1);
+        var reconciledTable = plan.TableStates.Single(t => t.TableId == "timecard_line_variables" &&
+                                                           t.SiteAttemptNumber == 1 &&
+                                                           t.UploadAttemptNumber == 1);
 
         if (reconciledTable.Status != "COMPLETED" ||
             reconciledTable.ExpectedRecordCount != 42 ||
@@ -130,7 +143,7 @@ public static class BigQueryRecoveryReadinessTest
 
             if (tableState.Status == "EMPTY" &&
                 result.Status !=
-                    BigQueryJobReconciliationStatus.NoJobRequired)
+                BigQueryJobReconciliationStatus.NoJobRequired)
             {
                 throw new InvalidOperationException(
                     $"Unexpected job for empty table " +

@@ -1,3 +1,4 @@
+
 using System;
 using System.Diagnostics;
 using System.Linq;
@@ -20,7 +21,8 @@ public static class BigQueryTrackingWriter
     public static async Task WriteAsync<T>(
         BigQueryClient client,
         string tableId,
-        T record)
+        T record,
+        string? logicalRecordId = null)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(record);
@@ -72,7 +74,7 @@ public static class BigQueryTrackingWriter
 
         string insertId = CreateInsertId(
             tableId,
-            json.GetRawText());
+            logicalRecordId ?? json.GetRawText());
 
         var row = new BigQueryInsertRow(insertId);
 

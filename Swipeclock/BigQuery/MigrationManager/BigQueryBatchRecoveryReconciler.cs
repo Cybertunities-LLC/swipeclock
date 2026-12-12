@@ -1,3 +1,4 @@
+
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -133,7 +134,30 @@ public sealed class BigQueryBatchRecoveryReconciler
             Guid runId,
             CancellationToken cancellationToken = default)
     {
+        IReadOnlyList<BigQueryBatchManifest> manifests =
+            await _store.LoadRunAsync(
+                runId,
+                cancellationToken);
+
+        return await ReconcileRunAsync(
+            client,
+            runId,
+            manifests.Select(manifest => manifest.BatchId).ToArray(),
+            cancellationToken);
+    }
+
+    // Reconcile only the batch identities sealed into the authoritative
+    // cloud run. This prevents stale local manifests from another computer
+    // or an abandoned preparation attempt from entering recovery.
+    public async Task<BigQueryBatchReconciliationSummary>
+        ReconcileRunAsync(
+            BigQueryClient client,
+            Guid runId,
+            IReadOnlyCollection<Guid> authoritativeBatchIds,
+            CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(authoritativeBatchIds);
 
         if (runId == Guid.Empty)
         {
@@ -142,17 +166,27 @@ public sealed class BigQueryBatchRecoveryReconciler
                 nameof(runId));
         }
 
-        IReadOnlyList<BigQueryBatchManifest> manifests =
-            await _store.LoadRunAsync(
-                runId,
-                cancellationToken);
+        if (authoritativeBatchIds.Any(batchId => batchId == Guid.Empty) ||
+            authoritativeBatchIds.Distinct().Count() != authoritativeBatchIds.Count)
+        {
+            throw new InvalidOperationException(
+                "The authoritative recovery batch set is invalid.");
+        }
 
         var results =
             new List<BigQueryBatchReconciliationResult>();
 
-        foreach (BigQueryBatchManifest manifest in manifests)
+        foreach (Guid batchId in authoritativeBatchIds.OrderBy(value => value))
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            BigQueryBatchManifest manifest =
+                await _store.LoadAsync(
+                    runId,
+                    batchId,
+                    cancellationToken)
+                ?? throw new InvalidOperationException(
+                    $"Authoritative manifest {batchId:N} is missing.");
 
             BigQueryBatchReconciliationResult result =
                 await ReconcileBatchAsync(

@@ -1,62 +1,80 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json;
-using System.Threading.Tasks;
 
-// Optional API capture. Does not write to BigQuery; caller stages returned records.
-// Historical windows must be supplied explicitly. No arbitrary 30-day cutoff.
+// Captures every optional endpoint with explicit coverage evidence.
+// Date-range endpoints are traversed from the 1999 API boundary in
+// bounded monthly windows; snapshot-only endpoints are never presented
+// as historical data.
 public static class SwipeclockOptionalApiCollector
 {
     private const string Host = "https://twpapi.payrollservers.us";
     private const int PageSize = 100;
     private const int MaxPagesPerWindow = 10000;
 
-    private sealed record Route(string Path, bool Paged = false,
-        bool DateRange = false, bool AsOfDate = false);
+    private enum CoverageMode
+    {
+        HistoricalDateRange,
+        AsOfSnapshot,
+        CurrentSnapshot
+    }
 
-    // Integrated scheduling and the existing time-off endpoints are handled elsewhere.
-    // Schema endpoints and payrollactivities are not business records.
+    private sealed record Route(
+        string Path,
+        CoverageMode Coverage,
+        bool Paged = false);
+
     private static readonly Route[] Routes =
     {
-        new("accruals", Paged: true, AsOfDate: true),
-        new("accruals/activity", Paged: true, DateRange: true),
-        new("employee/bulletins", Paged: true, DateRange: true),
-        new("rules/wfhaccruals"),
-        new("schedules")
+        new("accruals", CoverageMode.AsOfSnapshot, Paged: true),
+        new("accruals/activity", CoverageMode.HistoricalDateRange, Paged: true),
+        new("employee/bulletins", CoverageMode.HistoricalDateRange, Paged: true),
+        new("rules/wfhaccruals", CoverageMode.CurrentSnapshot),
+        new("schedules", CoverageMode.CurrentSnapshot)
     };
 
     public static async Task<IReadOnlyList<object>> CollectAsync(
-        string siteId, string token, DateOnly historicalStart,
-        DateOnly historicalEnd, DateTime snapshotAtUtc)
+        string siteId,
+        string token,
+        DateOnly historicalStart,
+        DateOnly historicalEnd,
+        DateTime snapshotAtUtc)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(siteId);
         ArgumentException.ThrowIfNullOrWhiteSpace(token);
+        if (historicalStart < SwipeclockHistoricalPolicy.EarliestSupportedDate)
+            throw new ArgumentOutOfRangeException(
+                nameof(historicalStart),
+                $"Optional history cannot begin before " +
+                $"{SwipeclockHistoricalPolicy.EarliestSupportedDate:yyyy-MM-dd}.");
         if (historicalStart > historicalEnd)
             throw new ArgumentException("Historical start must not exceed end.");
 
         var records = new List<object>();
         foreach (Route route in Routes)
         {
-            // Accrual balance is a point-in-time snapshot; activity and bulletins
-            // are windowed. Additional as-of snapshots require a separate policy.
-            var windows = route.DateRange
-                ? MonthWindows(historicalStart, historicalEnd)
-                : new List<(DateOnly Start, DateOnly End)>
-                    { (historicalStart, historicalEnd) };
+            IReadOnlyList<(DateOnly Start, DateOnly End)> windows =
+                route.Coverage == CoverageMode.HistoricalDateRange
+                    ? MonthWindows(historicalStart, historicalEnd)
+                    : new[] { (historicalStart, historicalEnd) };
 
-            foreach (var window in windows)
+            bool available = true;
+            int pagesRetrieved = 0;
+            long recordsRetrieved = 0;
+
+            foreach ((DateOnly start, DateOnly end) in windows)
             {
-                var query = new Dictionary<string, string>();
-                if (route.DateRange)
+                var query = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (route.Coverage == CoverageMode.HistoricalDateRange)
                 {
-                    query["startDate"] = window.Start.ToString("yyyy-MM-dd");
-                    query["endDate"] = window.End.ToString("yyyy-MM-dd");
+                    query["startDate"] = start.ToString("yyyy-MM-dd");
+                    query["endDate"] = end.ToString("yyyy-MM-dd");
                 }
-                if (route.AsOfDate)
+                else if (route.Coverage == CoverageMode.AsOfSnapshot)
+                {
                     query["asOfDate"] = historicalEnd.ToString("yyyy-MM-dd");
+                }
+
                 if (route.Paged)
                 {
                     query["page"] = "1";
@@ -67,14 +85,21 @@ public static class SwipeclockOptionalApiCollector
                 string url = baseUrl;
                 var visited = new HashSet<string>(StringComparer.Ordinal);
                 int page = 1;
+
                 while (true)
                 {
                     if (page > MaxPagesPerWindow)
-                        throw new InvalidOperationException($"Pagination limit reached: {route.Path}");
-                    string visitKey = url + "?" + string.Join("&", query.OrderBy(x => x.Key)
-                        .Select(x => Uri.EscapeDataString(x.Key) + "=" + Uri.EscapeDataString(x.Value)));
+                        throw new InvalidOperationException(
+                            $"Pagination limit reached for {route.Path}.");
+
+                    string visitKey = url + "?" + string.Join(
+                        "&",
+                        query.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                            .Select(pair => Uri.EscapeDataString(pair.Key) + "=" +
+                                            Uri.EscapeDataString(pair.Value)));
                     if (!visited.Add(visitKey))
-                        throw new InvalidOperationException($"Repeated page: {route.Path}");
+                        throw new InvalidOperationException(
+                            $"Repeated optional API page for {route.Path}.");
 
                     string json;
                     try
@@ -82,93 +107,187 @@ public static class SwipeclockOptionalApiCollector
                         json = await SwipeclockHelper.HttpGetAsync(url, query, token);
                     }
                     catch (HttpRequestException ex) when (
-                        ex.StatusCode == HttpStatusCode.NotFound ||
-                        (ex.StatusCode == HttpStatusCode.BadRequest &&
-                         route.Path.StartsWith("accruals", StringComparison.Ordinal)))
+                        ex.StatusCode == HttpStatusCode.NotFound &&
+                        pagesRetrieved == 0)
                     {
-                        // 400 is NOT proof of missing accrual categories. Report
-                        // it explicitly rather than silently treating as empty.
-                        Console.Error.WriteLine($"Optional endpoint unavailable: site={siteId} " +
-                            $"endpoint={route.Path} HTTP={(int)ex.StatusCode.Value}");
+                        available = false;
+                        break;
+                    }
+                    catch (HttpRequestException ex) when (
+                        ex.StatusCode == HttpStatusCode.BadRequest &&
+                        pagesRetrieved == 0 &&
+                        (
+                            string.Equals(
+                                route.Path,
+                                "accruals",
+                                StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(
+                                route.Path,
+                                "accruals/activity",
+                                StringComparison.OrdinalIgnoreCase)
+                        ) &&
+                        string.Equals(
+                            ex.Data["SwipeclockErrorCode"] as string,
+                            "ACCRUAL_CATEGORIES_NOT_CONFIGURED",
+                            StringComparison.Ordinal))
+                    {
+                        Console.WriteLine(
+                            $"Optional accrual endpoint unavailable: " +
+                            $"site={siteId}, endpoint={route.Path}, " +
+                            "reason=no accrual categories configured.");
+
+                        available = false;
                         break;
                     }
 
-                    using JsonDocument doc = JsonDocument.Parse(json);
-                    JsonElement root = doc.RootElement;
-                    JsonElement payload = root;
-                    bool hasArray = root.ValueKind == JsonValueKind.Array;
-                    if (root.ValueKind == JsonValueKind.Object)
-                    {
-                        foreach (string key in new[] { "Results", "results", "Items", "items", "Data", "data" })
-                        {
-                            if (root.TryGetProperty(key, out JsonElement candidate) &&
-                                candidate.ValueKind == JsonValueKind.Array)
-                            {
-                                payload = candidate;
-                                hasArray = true;
-                                break;
-                            }
-                        }
-                    }
-                    int count = hasArray ? payload.GetArrayLength() :
-                        root.ValueKind == JsonValueKind.Null ? 0 : 1;
-                    if (count > 0)
-                    {
-                        // Serialize JSON as a nested element, not an escaped string.
-                        records.Add(new Dictionary<string, object?>
-                        {
-                            ["SiteId"] = siteId,
-                            ["SnapshotAtUtc"] = snapshotAtUtc.ToUniversalTime().ToString("O"),
-                            ["Endpoint"] = route.Path,
-                            ["RequestParameters"] = JsonSerializer.SerializeToElement(query),
-                            ["ResponseData"] = root.Clone(),
-                            ["PageNumber"] = page,
-                            ["RecordCount"] = count
-                        });
-                    }
+                    using JsonDocument document = JsonDocument.Parse(json);
+                    JsonElement root = document.RootElement;
+                    JsonElement payload = FindPayload(root, out bool hasArray);
+                    if (route.Paged && !hasArray)
+                        throw new InvalidOperationException(
+                            $"Paged optional endpoint {route.Path} returned " +
+                            "no recognizable result array.");
+                    int count = hasArray
+                        ? payload.GetArrayLength()
+                        : root.ValueKind == JsonValueKind.Null ? 0 : 1;
 
-                    if (!route.Paged) break;
+                    records.Add(CreateResponseRecord(
+                        siteId,
+                        snapshotAtUtc,
+                        route.Path,
+                        query,
+                        root.Clone(),
+                        page,
+                        count));
+                    pagesRetrieved++;
+                    recordsRetrieved = checked(recordsRetrieved + count);
+
+                    if (!route.Paged)
+                        break;
+
                     string? next = NextPage(root);
                     if (!string.IsNullOrWhiteSpace(next))
                     {
                         Uri nextUri = new(new Uri(baseUrl), next);
-                        if (nextUri.Scheme != Uri.UriSchemeHttps ||
-                            !string.Equals(nextUri.Host, "twpapi.payrollservers.us", StringComparison.OrdinalIgnoreCase) ||
-                            !nextUri.AbsolutePath.Equals(new Uri(baseUrl).AbsolutePath, StringComparison.OrdinalIgnoreCase))
-                            throw new InvalidOperationException("Unsafe pagination URL.");
+                        ValidateNextPage(baseUrl, nextUri);
                         url = nextUri.GetLeftPart(UriPartial.Path);
                         query = ParseQuery(nextUri.Query);
                         page++;
                         continue;
                     }
 
-                    // When metadata is absent, only a short page proves the end
-                    // under conventional page-size semantics. Full pages are
-                    // ambiguous: fail closed rather than silently lose data.
+                    // A short page is the only safe terminal signal when
+                    // the service omits explicit next-page metadata.
                     if (count >= PageSize)
                         throw new InvalidOperationException(
-                            $"Pagination unverified for {route.Path}, site {siteId}, page {page}.");
+                            $"Pagination is unverified for {route.Path}, " +
+                            $"site {siteId}, page {page}.");
                     break;
+                }
+
+                if (!available)
+                    break;
+            }
+
+            object coverage = new
+            {
+                Kind = "Coverage",
+                Endpoint = route.Path,
+                Availability = available ? "Available" : "NotAvailable",
+                CoverageMode = route.Coverage.ToString(),
+                CoverageStartDate = route.Coverage == CoverageMode.HistoricalDateRange
+                    ? historicalStart.ToString("yyyy-MM-dd") : null,
+                CoverageEndDate = route.Coverage == CoverageMode.HistoricalDateRange
+                    ? historicalEnd.ToString("yyyy-MM-dd") : null,
+                AsOfDate = route.Coverage == CoverageMode.AsOfSnapshot
+                    ? historicalEnd.ToString("yyyy-MM-dd") : null,
+                PagesRetrieved = pagesRetrieved,
+                RecordsRetrieved = recordsRetrieved,
+                Complete = true
+            };
+
+            records.Add(CreateResponseRecord(
+                siteId,
+                snapshotAtUtc,
+                route.Path + "#coverage",
+                new Dictionary<string, string>(),
+                JsonSerializer.SerializeToElement(coverage),
+                pageNumber: 0,
+                recordCount: 0));
+        }
+
+        return records.AsReadOnly();
+    }
+
+    private static object CreateResponseRecord(
+        string siteId,
+        DateTime snapshotAtUtc,
+        string endpoint,
+        IReadOnlyDictionary<string, string> query,
+        JsonElement response,
+        int pageNumber,
+        int recordCount) =>
+        new Dictionary<string, object?>
+        {
+            ["SiteId"] = siteId,
+            ["SnapshotAtUtc"] = snapshotAtUtc.ToUniversalTime().ToString("O"),
+            ["Endpoint"] = endpoint,
+            ["RequestParameters"] = JsonSerializer.SerializeToElement(query),
+            ["ResponseData"] = response,
+            ["PageNumber"] = pageNumber,
+            ["RecordCount"] = recordCount
+        };
+
+    private static JsonElement FindPayload(JsonElement root, out bool hasArray)
+    {
+        hasArray = root.ValueKind == JsonValueKind.Array;
+        if (hasArray)
+            return root;
+
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            foreach (string key in new[] { "Results", "results", "Items", "items", "Data", "data" })
+            {
+                if (root.TryGetProperty(key, out JsonElement candidate) &&
+                    candidate.ValueKind == JsonValueKind.Array)
+                {
+                    hasArray = true;
+                    return candidate;
                 }
             }
         }
-        return records;
+
+        return root;
     }
 
     private static string? NextPage(JsonElement root)
     {
-        if (root.ValueKind != JsonValueKind.Object) return null;
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
         foreach (string key in new[] { "NextPageLink", "nextPageLink", "next", "Next" })
-            if (root.TryGetProperty(key, out JsonElement v) &&
-                v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString()))
-                return v.GetString();
+        {
+            if (root.TryGetProperty(key, out JsonElement value) &&
+                value.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(value.GetString()))
+                return value.GetString();
+        }
         return null;
+    }
+
+    private static void ValidateNextPage(string baseUrl, Uri nextUri)
+    {
+        Uri expected = new(baseUrl);
+        if (nextUri.Scheme != Uri.UriSchemeHttps ||
+            !string.Equals(nextUri.Host, expected.Host, StringComparison.OrdinalIgnoreCase) ||
+            !nextUri.AbsolutePath.Equals(expected.AbsolutePath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Unsafe optional API pagination URL.");
     }
 
     private static Dictionary<string, string> ParseQuery(string raw)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (string pair in raw.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        foreach (string pair in raw.TrimStart('?')
+                     .Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             string[] parts = pair.Split('=', 2);
             result[Uri.UnescapeDataString(parts[0])] =
@@ -177,19 +296,24 @@ public static class SwipeclockOptionalApiCollector
         return result;
     }
 
-    private static List<(DateOnly Start, DateOnly End)> MonthWindows(DateOnly start, DateOnly end)
+    private static IReadOnlyList<(DateOnly Start, DateOnly End)> MonthWindows(
+        DateOnly start,
+        DateOnly end)
     {
         var windows = new List<(DateOnly, DateOnly)>();
         DateOnly cursor = start;
         while (cursor <= end)
         {
-            DateOnly monthEnd = new(cursor.Year, cursor.Month,
+            DateOnly monthEnd = new(
+                cursor.Year,
+                cursor.Month,
                 DateTime.DaysInMonth(cursor.Year, cursor.Month));
             DateOnly stop = monthEnd < end ? monthEnd : end;
             windows.Add((cursor, stop));
-            if (stop == DateOnly.MaxValue) break;
+            if (stop == DateOnly.MaxValue)
+                break;
             cursor = stop.AddDays(1);
         }
-        return windows;
+        return windows.AsReadOnly();
     }
 }

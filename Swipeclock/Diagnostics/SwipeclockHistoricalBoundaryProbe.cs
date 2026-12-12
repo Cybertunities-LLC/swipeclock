@@ -53,7 +53,8 @@ public static class SwipeclockHistoricalBoundaryProbe
                     "Invalid pay period boundaries.");
 
             if (requestedDate.HasValue &&
-                start != requestedDate.Value)
+                (requestedDate.Value < start ||
+                 requestedDate.Value > end))
                 throw new InvalidOperationException(
                     "API returned an unexpected pay period.");
 
@@ -69,6 +70,21 @@ public static class SwipeclockHistoricalBoundaryProbe
             Console.WriteLine(
                 $"Period {count}: {start:yyyy-MM-dd} " +
                 $"through {end:yyyy-MM-dd}");
+
+            DateOnly apiBoundary =
+                SwipeclockHistoricalPolicy.EarliestSupportedDate;
+
+            if (start <= apiBoundary && end >= apiBoundary)
+            {
+                Console.WriteLine();
+                Console.WriteLine("SUPPORTED HISTORICAL BOUNDARY REACHED");
+                Console.WriteLine($"Site: {siteId}");
+                Console.WriteLine($"API boundary: {apiBoundary:yyyy-MM-dd}");
+                Console.WriteLine($"Oldest required period: {start} through {end}");
+                Console.WriteLine($"Periods retrieved: {count}");
+                Console.WriteLine("Historical completeness: VERIFIED TO API BOUNDARY");
+                return;
+            }
 
             if (string.IsNullOrWhiteSpace(
                     response.PayPeriodPrevBeginDate))
@@ -100,7 +116,9 @@ public static class SwipeclockHistoricalBoundaryProbe
                     "Previous period is not earlier.");
 
             newerPeriodStart = start;
-            requestedDate = previous;
+            requestedDate = previous < apiBoundary
+                ? apiBoundary
+                : previous;
         }
 
         throw new InvalidOperationException(
