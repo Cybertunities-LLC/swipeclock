@@ -1,4 +1,3 @@
-
 using System.Threading;
 using System.Collections.Concurrent;
 using System.Net.Http.Headers;
@@ -29,13 +28,6 @@ bool authorizeNewRun =
         "--new-run",
         StringComparison.OrdinalIgnoreCase));
 
-if (authorizeNewRun &&
-    executionMode != MigrationExecutionMode.Migration)
-{
-    throw new InvalidOperationException(
-        "--new-run is only valid with --mode=Migration.");
-}
-
 string? modeText = args
     .FirstOrDefault(value =>
         value.StartsWith("--mode=", StringComparison.OrdinalIgnoreCase))?.Split('=', 2)[1];
@@ -61,6 +53,13 @@ if (modeText != null &&
 
 Console.WriteLine($"Execution mode: {executionMode}");
 
+
+if (authorizeNewRun &&
+    executionMode != MigrationExecutionMode.Migration)
+{
+    throw new InvalidOperationException(
+        "--new-run is only valid with --mode=Migration.");
+}
 
 // =========================================================
 // ACQUIRE EXCLUSIVE LOCAL EXECUTION LOCK
@@ -153,12 +152,131 @@ switch (executionMode)
 
         return;
 
+
+    case MigrationExecutionMode.TestDataCleanupExecute:
+    {
+        // Scoped test-data cleanup only.
+        // Requires an exact confirmation entered at runtime.
+        // Production migration remains disabled.
+
+        using var cleanupClient =
+            await BigQueryHelper.CreateClientAsync();
+
+        IReadOnlyList<Guid> cleanupRunIds =
+            await BigQueryTestDataCleanupService
+                .FindEligibleTestRunIdsAsync(cleanupClient);
+
+        if (cleanupRunIds.Count == 0)
+        {
+            Console.WriteLine("No eligible test runs found.");
+            return;
+        }
+
+        BigQueryTestCleanupPreview cleanupPreview =
+            await BigQueryTestDataCleanupService
+                .CreatePreviewAsync(cleanupClient, cleanupRunIds);
+
+        Console.WriteLine(
+            $"Test runs: {cleanupRunIds.Count}");
+
+        Console.WriteLine(
+            $"Records to delete: {cleanupPreview.TotalRecordCount:N0}");
+
+        Console.WriteLine();
+        Console.WriteLine("REQUIRED CONFIRMATION:");
+        Console.WriteLine(cleanupPreview.RequiredConfirmation);
+
+        Console.WriteLine();
+        Console.Write("Paste confirmation to authorize deletion: ");
+
+        string? confirmation = Console.ReadLine();
+
+        if (!string.Equals(
+                confirmation,
+                cleanupPreview.RequiredConfirmation,
+                StringComparison.Ordinal))
+        {
+            Console.WriteLine("Confirmation mismatch. Nothing deleted.");
+            return;
+        }
+
+        // Authorization is valid for five minutes.
+        DateTimeOffset authorizedAt = DateTimeOffset.UtcNow;
+
+        var authorization = new BigQueryTestCleanupAuthorization(
+            confirmation,
+            authorizedAt,
+            authorizedAt.AddMinutes(5));
+
+        // Revalidates the preview and deletes only matching test RunIds.
+        await BigQueryTestDataCleanupService.ExecuteAsync(
+            cleanupClient,
+            cleanupPreview,
+            authorization);
+
+        Console.WriteLine("Test-data cleanup completed successfully.");
+
+        return;
+    }
+
+
     case MigrationExecutionMode.CleanupPreviewTest:
 
         await BigQueryMigrationTests
             .RunCleanupPreviewAsync();
 
         return;
+
+
+    case MigrationExecutionMode.TestDataCleanupPreview:
+    {
+        // Read-only inventory of eligible test migration runs.
+        // No BigQuery records are deleted.
+        using var client = await BigQueryHelper.CreateClientAsync();
+
+        // Discover completed or otherwise non-running test runs.
+        IReadOnlyList<Guid> runIds =
+            await BigQueryTestDataCleanupService
+                .FindEligibleTestRunIdsAsync(client);
+
+        if (runIds.Count == 0)
+        {
+            Console.WriteLine("No eligible test runs found.");
+            return;
+        }
+
+        // Count records across every registered cleanup table.
+        BigQueryTestCleanupPreview preview =
+            await BigQueryTestDataCleanupService
+                .CreatePreviewAsync(client, runIds);
+
+        Console.WriteLine();
+        Console.WriteLine("TEST DATA CLEANUP PREVIEW");
+        Console.WriteLine("=========================");
+
+        Console.WriteLine($"Eligible test runs: {runIds.Count}");
+
+// Use a distinct variable name to avoid shadowing
+// the migration RunId declared elsewhere in Program.cs.
+        foreach (Guid testRunId in runIds)
+        {
+            Console.WriteLine($"RunId: {testRunId:D}");
+        }
+
+        foreach (var table in preview.Tables)
+        {
+            Console.WriteLine(
+                $"{table.TableId}: {table.RecordCount:N0}");
+        }
+
+        Console.WriteLine(
+            $"TOTAL RECORDS: {preview.TotalRecordCount:N0}");
+
+        Console.WriteLine("No records deleted.");
+
+        return;
+    }
+
 
     case MigrationExecutionMode.ExecutionLockTest:
 
@@ -197,7 +315,7 @@ const bool destructiveCleanupEnabled = false;
 bool clearExistingData = false;
 
 // Set to null to select the first testSiteCount distinct sites from the CSV.
-string? testSiteId = "129121";
+string? testSiteId = "134144";
 int testSiteCount = 5;
 int maxConcurrentSites = 4;
 
@@ -258,8 +376,11 @@ if (!enableSharedBatchUploads)
 
 // Maximum historical pay periods retrieved in test mode.
 // Null means no additional limit.
-int? testMaxHistoricalPayPeriods = 5;
+int? testMaxHistoricalPayPeriods = null;
 
+// Earliest date for historical retrieval in test mode.
+// Production will continue using the full supported history.
+DateOnly? testHistoricalStartDate = new(2005, 1, 1);
 
 // =========================================================
 // LOAD SITE IDS FROM CSV
@@ -866,8 +987,8 @@ async Task RecordBatchManifestAsync(
         "migration_batch_runs",
         record,
         logicalRecordId:
-            $"{manifest.RunId:D}|{manifest.BatchId:D}|" +
-            $"{manifest.Status}|{manifest.UploadedRecordCount?.ToString() ?? "null"}");
+        $"{manifest.RunId:D}|{manifest.BatchId:D}|" +
+        $"{manifest.Status}|{manifest.UploadedRecordCount?.ToString() ?? "null"}");
 }
 
 
@@ -1296,9 +1417,12 @@ async Task ProcessSiteAsync(
                             token,
                             snapshotTime,
                             maxPayPeriods:
-                            testMode
-                                ? testMaxHistoricalPayPeriods
-                                : null);
+                            testMode ? testMaxHistoricalPayPeriods : null,
+
+// Apply the 2005 cutoff only in test mode.
+// Production uses the configured historical policy.
+                            historicalStartDate:
+                            testMode ? testHistoricalStartDate : null);
             }
             catch (MissingCurrentPayPeriodException ex)
                 when (employees.Results.Count == 0)

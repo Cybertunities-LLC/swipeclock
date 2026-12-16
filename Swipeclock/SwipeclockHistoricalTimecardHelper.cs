@@ -7,7 +7,8 @@ public static class SwipeclockHistoricalTimecardHelper
             string siteId,
             string token,
             DateTimeOffset snapshotTime,
-            int? maxPayPeriods = null)
+            int? maxPayPeriods = null,
+            DateOnly? historicalStartDate = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(siteId);
         ArgumentException.ThrowIfNullOrWhiteSpace(token);
@@ -65,7 +66,7 @@ public static class SwipeclockHistoricalTimecardHelper
                     $"Site {siteId}: Additional response properties: " +
                     string.Join(", ", response.AdditionalData.Keys));
             }
-            
+
 // =====================================================
 // DETECT MISSING CURRENT PAY PERIOD
 // =====================================================
@@ -159,8 +160,14 @@ public static class SwipeclockHistoricalTimecardHelper
                 break;
             }
 
+// Use the configured historical cutoff when provided.
+// Never retrieve dates earlier than the API's supported boundary.
             DateOnly apiBoundary =
-                SwipeclockHistoricalPolicy.EarliestSupportedDate;
+                historicalStartDate.HasValue &&
+                historicalStartDate.Value >
+                SwipeclockHistoricalPolicy.EarliestSupportedDate
+                    ? historicalStartDate.Value
+                    : SwipeclockHistoricalPolicy.EarliestSupportedDate;
 
             if (periodStart <= apiBoundary)
             {
@@ -208,10 +215,20 @@ public static class SwipeclockHistoricalTimecardHelper
                     $"for site {siteId}.");
             }
 
+// Stop before requesting a pay period earlier than the cutoff.
+// Keep all successfully retrieved periods.
+            if (previousPeriodStart < apiBoundary)
+            {
+                Console.WriteLine(
+                    $"Site {siteId}: Historical cutoff reached at " +
+                    $"{apiBoundary:yyyy-MM-dd}. " +
+                    $"Retrieved {periodCount:N0} pay periods.");
+
+                break;
+            }
+
             newerPeriodStart = periodStart;
-            requestedPeriodDate = previousPeriodStart < apiBoundary
-                ? apiBoundary
-                : previousPeriodStart;
+            requestedPeriodDate = previousPeriodStart;
         }
 
 

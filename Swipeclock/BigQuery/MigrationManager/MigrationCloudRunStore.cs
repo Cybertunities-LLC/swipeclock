@@ -57,8 +57,16 @@ public sealed class MigrationCloudRunStore
 
         if (existing != null)
         {
-            ValidateConfiguration(
-                existing, testMode, testSiteId, selectedSiteIds);
+            // A completed run may be followed by a different
+            // site selection only with explicit authorization.
+            if (existing.Phase != MigrationCloudRunPhase.Completed)
+            {
+                ValidateConfiguration(
+                    existing,
+                    testMode,
+                    testSiteId,
+                    selectedSiteIds);
+            }
 
             if (existing.Phase == MigrationCloudRunPhase.Completed)
             {

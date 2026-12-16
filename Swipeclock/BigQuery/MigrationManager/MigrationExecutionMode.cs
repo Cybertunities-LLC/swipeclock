@@ -12,5 +12,16 @@ public enum MigrationExecutionMode
     RecoveryReadinessTest,
     TableRegistryTest,
     CleanupPreviewTest,
-    ExecutionLockTest
+    ExecutionLockTest,
+
+    // Read-only historical activity diagnostic.
+    HistoricalActivityProbe,
+
+    // Preview all eligible test-run records before cleanup.
+// This mode never deletes BigQuery data.
+    TestDataCleanupPreview,
+    
+    // Explicitly authorized cleanup of completed test migrations.
+    TestDataCleanupExecute 
+    
 }
