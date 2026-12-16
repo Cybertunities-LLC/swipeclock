@@ -21,6 +21,129 @@ public sealed class BigQueryCloudRecoveryStore
     public static string GetManifestObjectName(Guid runId, Guid batchId) =>
         $"runs/{Validate(runId, nameof(runId)):N}/manifests/{Validate(batchId, nameof(batchId)):N}.manifest.json";
 
+
+    // Cloud location for a site's completed preparation checkpoint.
+// Each checkpoint belongs to one migration run and site.
+    public static string GetSiteCheckpointObjectName(
+        Guid runId,
+        string siteId)
+    {
+        if (runId == Guid.Empty)
+            throw new ArgumentException(
+                "RunId cannot be empty.", nameof(runId));
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(siteId);
+
+        // Site IDs must be numeric to prevent invalid GCS paths.
+        if (!siteId.All(char.IsAsciiDigit))
+            throw new ArgumentException(
+                "SiteId must contain only ASCII digits.",
+                nameof(siteId));
+
+        return $"runs/{runId:N}/sites/{siteId}/prepared.json";
+    }
+
+
+    // Persist a completed site's preparation checkpoint to GCS.
+// The object is immutable and scoped to its migration RunId.
+// Call only after all records for the site are durably persisted.
+    public async Task SaveSiteCheckpointAsync(
+        PreparedSiteCheckpoint checkpoint,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+
+        string objectName = GetSiteCheckpointObjectName(
+            checkpoint.RunId,
+            checkpoint.SiteId);
+
+        // Validate checkpoint metadata before persistence.
+        if (checkpoint.PreparedAtUtc == default ||
+            checkpoint.CapturedAtUtc == default ||
+            checkpoint.ExpectedRecordCounts == null ||
+            checkpoint.TableStartedAtUtc == null)
+        {
+            throw new InvalidOperationException(
+                "Site preparation checkpoint is incomplete.");
+        }
+
+        string temporaryPath = Path.Combine(
+            Path.GetTempPath(),
+            $"swipeclock-checkpoint-{Guid.NewGuid():N}.json");
+
+        try
+        {
+            // Serialize the checkpoint without modifying its contents.
+            string json = System.Text.Json.JsonSerializer.Serialize(
+                checkpoint);
+
+            await File.WriteAllTextAsync(
+                temporaryPath,
+                json,
+                cancellationToken);
+
+            string hash = await ComputeSha256Async(
+                temporaryPath,
+                cancellationToken);
+
+            // Existing immutable upload logic verifies content integrity.
+            await EnsureImmutableAsync(
+                temporaryPath,
+                objectName,
+                "application/json",
+                hash,
+                cancellationToken);
+        }
+        finally
+        {
+            // Remove only our temporary serialization file.
+            if (File.Exists(temporaryPath))
+                File.Delete(temporaryPath);
+        }
+    }
+
+
+    // Read a previously completed site's preparation checkpoint.
+// Returns null when no checkpoint exists.
+    public async Task<PreparedSiteCheckpoint?> LoadSiteCheckpointAsync(
+        Guid runId,
+        string siteId,
+        CancellationToken cancellationToken = default)
+    {
+        string objectName = GetSiteCheckpointObjectName(
+            runId, siteId);
+
+        try
+        {
+            var (json, _) = await DownloadJsonAsync(
+                objectName,
+                cancellationToken);
+
+            var checkpoint =
+                System.Text.Json.JsonSerializer.Deserialize<
+                    PreparedSiteCheckpoint>(json)
+                ?? throw new InvalidOperationException(
+                    "Invalid site preparation checkpoint.");
+
+            // Never accept a checkpoint belonging to another run or site.
+            if (checkpoint.RunId != runId ||
+                checkpoint.SiteId != siteId ||
+                checkpoint.PreparedAtUtc == default)
+            {
+                throw new InvalidOperationException(
+                    "Site preparation checkpoint identity mismatch.");
+            }
+
+            return checkpoint;
+        }
+        catch (Google.GoogleApiException ex)
+            when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+    }
+
+
     public async Task<CloudObjectWriteResult> EnsureImmutableAsync(
         string localPath,
         string objectName,
@@ -62,8 +185,8 @@ public sealed class BigQueryCloudRecoveryStore
                 cancellationToken: cancellationToken);
 
             long generation = existing.Generation ??
-                throw new InvalidOperationException(
-                    "Existing GCS object has no generation.");
+                              throw new InvalidOperationException(
+                                  "Existing GCS object has no generation.");
 
             string verificationPath = Path.Combine(
                 Path.GetTempPath(),
@@ -105,7 +228,7 @@ public sealed class BigQueryCloudRecoveryStore
 
         string fullPath = Path.GetFullPath(localPath);
         string directory = Path.GetDirectoryName(fullPath) ??
-            throw new InvalidOperationException("Invalid destination directory.");
+                           throw new InvalidOperationException("Invalid destination directory.");
         Directory.CreateDirectory(directory);
 
         if (File.Exists(fullPath))
@@ -156,7 +279,7 @@ public sealed class BigQueryCloudRecoveryStore
             cancellationToken: cancellationToken);
 
         long generation = metadata.Generation ??
-            throw new InvalidOperationException("GCS object has no generation.");
+                          throw new InvalidOperationException("GCS object has no generation.");
 
         await using var stream = new MemoryStream();
         await _client.DownloadObjectAsync(
@@ -193,6 +316,64 @@ public sealed class BigQueryCloudRecoveryStore
         return updated.Generation ?? throw new InvalidOperationException(
             "GCS did not return the updated generation.");
     }
+
+    // Discover persisted manifests belonging to an existing migration.
+// Read-only: does not modify GCS objects or migration state.
+    public async Task<IReadOnlyList<Guid>> ListManifestBatchIdsAsync(
+        Guid runId,
+        CancellationToken cancellationToken = default)
+    {
+        if (runId == Guid.Empty)
+        {
+            throw new ArgumentException(
+                "RunId cannot be empty.",
+                nameof(runId));
+        }
+
+        string prefix = $"runs/{runId:N}/manifests/";
+
+        var batchIds = new HashSet<Guid>();
+
+        var objects = _client.ListObjectsAsync(
+            BucketName,
+            prefix: prefix);
+
+        await foreach (var item in objects.WithCancellation(
+                           cancellationToken))
+        {
+            string fileName = Path.GetFileName(item.Name);
+
+            const string suffix = ".manifest.json";
+
+            if (!fileName.EndsWith(
+                    suffix,
+                    StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Unexpected object in manifest directory: {item.Name}");
+            }
+
+            string batchIdText = fileName[..^suffix.Length];
+
+            if (!Guid.TryParseExact(
+                    batchIdText,
+                    "N",
+                    out Guid batchId))
+            {
+                throw new InvalidOperationException(
+                    $"Invalid manifest batch ID: {item.Name}");
+            }
+
+            if (!batchIds.Add(batchId))
+            {
+                throw new InvalidOperationException(
+                    $"Duplicate manifest batch ID: {batchId}");
+            }
+        }
+
+        return batchIds.OrderBy(id => id).ToArray();
+    }
+
 
     public async Task<long> GetGenerationAsync(
         string objectName,

@@ -6,8 +6,10 @@ using System.Text.Json.Nodes;
 
 public sealed class BigQueryBatchBuffer
 {
-    private readonly Dictionary<string, TableBuffer> _buffers =
-        new(StringComparer.Ordinal);
+    // Keep each site's records isolated within its own table buffer.
+// Prevents batches from mixing records from different sites.
+    private readonly Dictionary<(string SiteId, string TableId), TableBuffer>
+        _buffers = new();
 
     private readonly int _maxRecordsPerBatch;
     private readonly long _maxBytesPerBatch;
@@ -56,10 +58,13 @@ public sealed class BigQueryBatchBuffer
                 $"the maximum batch size of {_maxBytesPerBatch} bytes.");
         }
 
-        if (!_buffers.TryGetValue(tableId, out TableBuffer? buffer))
+// Isolate each site's records within its own table buffer.
+        var bufferKey = (SiteId: siteId, TableId: tableId);
+
+        if (!_buffers.TryGetValue(bufferKey, out TableBuffer? buffer))
         {
             buffer = new TableBuffer(tableId);
-            _buffers.Add(tableId, buffer);
+            _buffers.Add(bufferKey, buffer);
         }
 
         var completed = new List<BigQueryBufferedBatch>();
@@ -127,23 +132,49 @@ public sealed class BigQueryBatchBuffer
     // FLUSH ONE TABLE
     // =========================================================
 
-    public BigQueryBufferedBatch? FlushTable(string tableId)
+// Flush all site-specific buffers for the requested table.
+    public IReadOnlyList<BigQueryBufferedBatch> FlushTable(string tableId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tableId);
 
-        if (!_buffers.TryGetValue(tableId, out TableBuffer? buffer))
+        var completed = new List<BigQueryBufferedBatch>();
+
+        foreach (var entry in _buffers)
         {
-            return null;
+            if (entry.Key.TableId != tableId)
+                continue;
+
+            if (entry.Value.Records.Count > 0)
+                completed.Add(Drain(entry.Value));
         }
 
-        if (buffer.Records.Count == 0)
-        {
-            return null;
-        }
-
-        return Drain(buffer);
+        return completed;
     }
 
+    
+   // =========================================================
+// FLUSH RECORDS FOR ONE SITE
+// =========================================================
+
+// Flush only buffers belonging to the specified site.
+    public IReadOnlyList<BigQueryBufferedBatch> FlushSite(string siteId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(siteId);
+
+        var completed = new List<BigQueryBufferedBatch>();
+
+        foreach (var entry in _buffers)
+        {
+            if (entry.Key.SiteId != siteId)
+                continue;
+
+            if (entry.Value.Records.Count > 0)
+                completed.Add(Drain(entry.Value));
+        }
+
+        return completed;
+    }
+    
     // =========================================================
     // FLUSH ALL TABLES
     // =========================================================

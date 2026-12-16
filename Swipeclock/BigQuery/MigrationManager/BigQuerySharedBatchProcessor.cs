@@ -43,7 +43,7 @@ public sealed class BigQuerySharedBatchProcessor
         _runId = runId;
 
         _coordinator = coordinator ??
-            throw new ArgumentNullException(nameof(coordinator));
+                       throw new ArgumentNullException(nameof(coordinator));
 
         _maxBytesPerBatch = maxBytesPerBatch;
 
@@ -94,6 +94,47 @@ public sealed class BigQuerySharedBatchProcessor
         }
     }
 
+
+    // =========================================================
+// FLUSH ONE SITE TO DURABLE GCS BATCHES
+// =========================================================
+
+// Flush all buffered records for one site and persist
+// their batches before returning.
+    public async Task FlushSiteAsync(
+        string siteId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(siteId);
+
+        await _gate.WaitAsync(cancellationToken);
+
+        try
+        {
+            EnsureNotCompleted();
+            EnsureNoPendingFailures();
+
+            // Extract only this site's buffered records.
+            IReadOnlyList<BigQueryBufferedBatch> batches =
+                _buffer.FlushSite(siteId);
+
+            foreach (BigQueryBufferedBatch batch in batches)
+            {
+                QueueBatch(batch);
+            }
+
+            // Prepare and persist every pending batch to GCS.
+            // Exceptions prevent the caller from writing
+            // a site-completion checkpoint.
+            await PersistPendingAsync(cancellationToken);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+
     // =========================================================
     // FLUSH ONE TABLE
     // =========================================================
@@ -111,11 +152,14 @@ public sealed class BigQuerySharedBatchProcessor
             EnsureNotCompleted();
             EnsureNoPendingFailures();
 
-            BigQueryBufferedBatch? batch =
+// Each table may contain separate buffers for multiple sites.
+            IReadOnlyList<BigQueryBufferedBatch> batches =
                 _buffer.FlushTable(tableId);
 
-            if (batch != null)
+            foreach (BigQueryBufferedBatch batch in batches)
+            {
                 QueueBatch(batch);
+            }
 
             await PersistPendingAsync(cancellationToken);
         }
@@ -128,6 +172,58 @@ public sealed class BigQuerySharedBatchProcessor
     // =========================================================
     // COMPLETE ALL BUFFERS
     // =========================================================
+
+    // Restore previously prepared manifests without generating
+// new batch identities or resubmitting their payloads.
+    public async Task RestorePreparedManifestsAsync(
+        IReadOnlyList<BigQueryBatchManifest> manifests,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(manifests);
+
+        await _gate.WaitAsync(cancellationToken);
+
+        try
+        {
+            EnsureNotCompleted();
+
+            if (_preparedManifests.Count != 0 ||
+                _pending.Count != 0 ||
+                _buffer.HasBufferedRecords)
+            {
+                throw new InvalidOperationException(
+                    "Recovery must occur before new records are added.");
+            }
+
+            var batchIds = new HashSet<Guid>();
+
+            foreach (BigQueryBatchManifest manifest in manifests)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Reject mismatched, duplicate, or already submitted batches.
+                if (manifest.RunId != _runId ||
+                    manifest.BatchId == Guid.Empty ||
+                    !batchIds.Add(manifest.BatchId) ||
+                    manifest.Status != BigQueryBatchStatus.Planned ||
+                    manifest.SiteRecordCounts.Count != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Invalid preparation recovery batch {manifest.BatchId}.");
+                }
+
+                _preparedManifests.Add(manifest);
+            }
+
+            Console.WriteLine(
+                $"Restored {_preparedManifests.Count:N0} prepared batch manifests.");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
 
     public async Task<IReadOnlyList<BigQueryBatchManifest>>
         CompleteAsync(
@@ -271,8 +367,7 @@ public sealed class BigQuerySharedBatchProcessor
         if (records.Count > 0)
             result.Add(CreatePending(source.TableId, records, counts));
 
-        long total = result.Sum(
-            item => item.Batch.RecordCount);
+        long total = result.Sum(item => item.Batch.RecordCount);
 
         if (total != source.RecordCount)
         {
@@ -297,12 +392,11 @@ public sealed class BigQuerySharedBatchProcessor
         }
 
         if (combinedCounts.Count != source.SiteRecordCounts.Count ||
-            source.SiteRecordCounts.Any(
-                entry =>
-                    !combinedCounts.TryGetValue(
-                        entry.Key,
-                        out long count) ||
-                    count != entry.Value))
+            source.SiteRecordCounts.Any(entry =>
+                !combinedCounts.TryGetValue(
+                    entry.Key,
+                    out long count) ||
+                count != entry.Value))
         {
             throw new InvalidOperationException(
                 "Batch splitting changed site record counts.");
@@ -380,7 +474,7 @@ public sealed class BigQuerySharedBatchProcessor
             if (manifest.BatchId != pending.BatchId ||
                 manifest.RunId != _runId ||
                 manifest.ExpectedRecordCount !=
-                    pending.Batch.RecordCount)
+                pending.Batch.RecordCount)
             {
                 throw new InvalidOperationException(
                     "Persisted manifest identity or count mismatch.");
@@ -415,11 +509,9 @@ public sealed class BigQuerySharedBatchProcessor
 
         try
         {
-            int pendingRecords = _pending.Sum(
-                item => item.Batch.Records.Count);
+            int pendingRecords = _pending.Sum(item => item.Batch.Records.Count);
 
-            long pendingBytes = _pending.Sum(
-                item => item.Batch.EstimatedBytes);
+            long pendingBytes = _pending.Sum(item => item.Batch.EstimatedBytes);
 
             return new BigQuerySharedBatchStatistics(
                 checked(

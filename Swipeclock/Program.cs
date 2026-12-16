@@ -289,6 +289,138 @@ switch (executionMode)
         return;
 
 
+    case MigrationExecutionMode.PreparedBatchRecoveryTest:
+    {
+        // Read-only diagnostic for interrupted production preparation.
+        // Does not upload, delete, or modify migration state.
+
+        Guid recoveryRunId = Guid.Parse(
+            "cea27f10-7cf7-4f21-be9b-ed8fc24e4cab");
+
+        var recoveryStorageClient =
+            await GoogleCloudStorageHelper.CreateClientAsync();
+
+        var recoveryStore =
+            new BigQueryCloudRecoveryStore(recoveryStorageClient);
+
+        IReadOnlyList<Guid> batchIds =
+            await recoveryStore.ListManifestBatchIdsAsync(
+                recoveryRunId);
+
+        Console.WriteLine(
+            $"Prepared manifests found: {batchIds.Count:N0}");
+
+        Console.WriteLine(
+            $"RunId: {recoveryRunId:D}");
+
+
+        // Validate each GCS manifest without modifying migration state.
+// Payload integrity verification will follow separately.
+        int validManifests = 0;
+        long expectedRecords = 0;
+
+        foreach (Guid batchId in batchIds)
+        {
+            string objectName =
+                BigQueryCloudRecoveryStore.GetManifestObjectName(
+                    recoveryRunId,
+                    batchId);
+
+            var (json, generation) =
+                await recoveryStore.DownloadJsonAsync(objectName);
+
+            BigQueryBatchManifest manifest =
+                System.Text.Json.JsonSerializer.Deserialize<
+                    BigQueryBatchManifest>(json)
+                ?? throw new InvalidOperationException(
+                    $"Invalid manifest: {batchId}");
+
+            // Verify that the manifest belongs to this production run.
+            if (manifest.RunId != recoveryRunId ||
+                manifest.BatchId != batchId ||
+                manifest.CloudPayloadGeneration is null or <= 0 ||
+                string.IsNullOrWhiteSpace(manifest.CloudPayloadObject) ||
+                manifest.CloudPayloadObject !=
+                BigQueryCloudRecoveryStore.GetPayloadObjectName(
+                    recoveryRunId, batchId) ||
+                manifest.CloudManifestObject != objectName ||
+                generation <= 0)
+            {
+                throw new InvalidOperationException(
+                    $"Manifest validation failed: {batchId}");
+            }
+
+            validManifests++;
+
+            expectedRecords = checked(
+                expectedRecords + manifest.ExpectedRecordCount);
+        }
+
+        Console.WriteLine($"Valid manifests: {validManifests:N0}");
+        Console.WriteLine($"Expected records: {expectedRecords:N0}");
+        Console.WriteLine("Manifest metadata validation completed.");
+
+        // Inventory recovered batches by site and table.
+// Read-only: does not modify GCS, BigQuery, or migration state.
+        var siteCounts = new Dictionary<string, long>();
+        var tableCounts = new Dictionary<string, long>();
+
+        foreach (Guid batchId in batchIds)
+        {
+            string objectName =
+                BigQueryCloudRecoveryStore.GetManifestObjectName(
+                    recoveryRunId, batchId);
+
+            var (json, _) =
+                await recoveryStore.DownloadJsonAsync(objectName);
+
+            BigQueryBatchManifest manifest =
+                System.Text.Json.JsonSerializer.Deserialize<
+                    BigQueryBatchManifest>(json)
+                ?? throw new InvalidOperationException(
+                    $"Invalid manifest: {batchId}");
+
+            // Aggregate expected records by destination table.
+            tableCounts.TryGetValue(manifest.TableId, out long tableTotal);
+
+            tableCounts[manifest.TableId] = checked(
+                tableTotal + manifest.ExpectedRecordCount);
+
+            // Aggregate expected records by site.
+            foreach (var site in manifest.SiteRecordCounts)
+            {
+                siteCounts.TryGetValue(site.Key, out long siteTotal);
+
+                siteCounts[site.Key] = checked(
+                    siteTotal + site.Value);
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("RECOVERED TABLE INVENTORY");
+
+        foreach (var table in tableCounts.OrderBy(x => x.Key))
+        {
+            Console.WriteLine($"{table.Key}: {table.Value:N0}");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("RECOVERED SITE INVENTORY");
+
+        foreach (var site in siteCounts.OrderBy(x => x.Key))
+        {
+            Console.WriteLine($"Site {site.Key}: {site.Value:N0} records");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"Sites represented: {siteCounts.Count:N0}");
+        Console.WriteLine(
+            $"Total site records: {siteCounts.Values.Sum():N0}");
+
+        return;
+    }
+
+
     default:
 
         throw new ArgumentOutOfRangeException(
@@ -905,9 +1037,49 @@ var sharedBatchProcessor =
         maxRecordsPerBatch: 10_000,
         maxBytesPerBatch: 50L * 1024 * 1024);
 
+
+// Restore completed-site checkpoints for the existing RunId.
+// A checkpoint is evidence of completed preparation,
+// but its batches must also be restored before skipping the site.
+var recoveredCheckpoints =
+    new Dictionary<string, PreparedSiteCheckpoint>(
+        StringComparer.Ordinal);
+
+foreach (string siteId in selectedSiteIds)
+{
+    PreparedSiteCheckpoint? savedCheckpoint =
+        await cloudRecoveryStore.LoadSiteCheckpointAsync(
+            runId,
+            siteId);
+
+    if (savedCheckpoint != null)
+    {
+        recoveredCheckpoints.Add(siteId, savedCheckpoint);
+    }
+}
+
+Console.WriteLine(
+    $"Recovered site checkpoints: {recoveredCheckpoints.Count:N0}");
+
 var preparedSites =
     new ConcurrentDictionary<string, PreparedSiteState>(
         StringComparer.Ordinal);
+
+// Recovery manager for interrupted preparation.
+// Reuses the existing GCS store and local manifest storage.
+var preparationRecoveryManager = new BigQueryCloudRecoveryManager(
+    cloudRecoveryStore,
+    batchManifestStore,
+    payloadDirectory);
+
+// Discover previously persisted batches for this RunId.
+// Discovery only: do not upload or mark them authoritative.
+IReadOnlyList<Guid> existingPreparedBatchIds =
+    await cloudRecoveryStore.ListManifestBatchIdsAsync(runId);
+
+Console.WriteLine(
+    $"Existing prepared batches in GCS: " +
+    $"{existingPreparedBatchIds.Count:N0}");
 
 
 // =========================================================
@@ -1007,6 +1179,31 @@ async Task ProcessSiteAsync(
     string siteId,
     int i)
 {
+    // Skip sites whose preparation was durably completed
+// and whose original batches have been restored.
+    if (recoveredCheckpoints.TryGetValue(
+            siteId, out PreparedSiteCheckpoint? savedSite))
+    {
+        var restoredSiteState = new PreparedSiteState(
+            savedSite.SiteId,
+            savedSite.SiteStartedAtUtc,
+            savedSite.CapturedAtUtc,
+            savedSite.ExpectedRecordCounts,
+            savedSite.TableStartedAtUtc);
+
+        if (!preparedSites.TryAdd(siteId, restoredSiteState))
+        {
+            throw new InvalidOperationException(
+                $"Recovered site {siteId} was registered twice.");
+        }
+
+        Console.WriteLine(
+            $"Site {siteId}: Reusing completed GCS preparation.");
+
+        return;
+    }
+
+
     DateTimeOffset siteStartedAt =
         DateTimeOffset.UtcNow;
 
@@ -1956,6 +2153,13 @@ async Task ProcessSiteAsync(
                 stagedSiteRecords[tableId]);
         }
 
+        // Site data has been handed to the shared processor.
+// Durable completion is established only after FlushSiteAsync
+// and the GCS checkpoint succeed.
+        Console.WriteLine(
+            $"Site {siteId}: All staged tables submitted to batch processor.");
+
+
         stagedSiteRecords.Clear();
 
         Console.WriteLine(
@@ -1964,6 +2168,7 @@ async Task ProcessSiteAsync(
 
 
         preparationStopwatch.Stop();
+
 
         var preparedSiteState =
             new PreparedSiteState(
@@ -1975,6 +2180,145 @@ async Task ProcessSiteAsync(
                 expectedRecordCounts,
                 tableStartedAtUtc);
 
+
+        // Restore existing batch payloads and manifests from GCS.
+// Preserve original batch IDs to prevent duplicate uploads.
+        if (existingPreparedBatchIds.Count > 0)
+        {
+            Console.WriteLine(
+                $"Restoring {existingPreparedBatchIds.Count:N0} GCS batches.");
+
+// Identify batches belonging exclusively to checkpointed sites.
+// Leave interrupted-site batches untouched in GCS.
+            var recoverableBatchIds = new List<Guid>();
+
+            foreach (Guid batchId in existingPreparedBatchIds)
+            {
+                string objectName =
+                    BigQueryCloudRecoveryStore.GetManifestObjectName(
+                        runId, batchId);
+
+                var (json, _) =
+                    await cloudRecoveryStore.DownloadJsonAsync(objectName);
+
+                BigQueryBatchManifest manifest =
+                    System.Text.Json.JsonSerializer.Deserialize<
+                        BigQueryBatchManifest>(json)
+                    ?? throw new InvalidOperationException(
+                        $"Invalid recovery manifest {batchId:N}.");
+
+                // Fail closed on corrupt or mismatched identities.
+                if (manifest.RunId != runId ||
+                    manifest.BatchId != batchId ||
+                    manifest.SiteRecordCounts.Count != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Invalid recovery batch identity {batchId:N}.");
+                }
+
+                string batchSiteId = manifest.SiteRecordCounts.Keys.Single();
+
+                if (recoveredCheckpoints.ContainsKey(batchSiteId))
+                {
+                    recoverableBatchIds.Add(batchId);
+                }
+            }
+
+            Console.WriteLine(
+                $"Recoverable batches: {recoverableBatchIds.Count:N0}");
+
+            Console.WriteLine(
+                $"Interrupted-site batches excluded: " +
+                $"{existingPreparedBatchIds.Count - recoverableBatchIds.Count:N0}");
+
+// Restore only checkpointed-site batches.
+// Preserve their original batch identities and verify payload hashes.
+            IReadOnlyList<BigQueryBatchManifest> restoredManifests =
+                recoverableBatchIds.Count == 0
+                    ? Array.Empty<BigQueryBatchManifest>()
+                    : await preparationRecoveryManager.RestoreRunAsync(
+                        runId,
+                        recoverableBatchIds); // Do not automatically accept batches from sites without
+            // durable completion checkpoints.
+            foreach (BigQueryBatchManifest manifest in restoredManifests)
+            {
+                if (manifest.SiteRecordCounts.Count != 1 ||
+                    manifest.SiteRecordCounts.Keys.Any(siteId => !recoveredCheckpoints.ContainsKey(siteId)))
+                {
+                    throw new InvalidOperationException(
+                        $"Batch {manifest.BatchId:N} belongs to an " +
+                        "incomplete or uncheckpointed site. " +
+                        "Automatic recovery is blocked.");
+                }
+            }
+
+
+            // Verify every recovered site's table counts before
+// accepting its previously prepared batches.
+            foreach (var checkpointEntry in recoveredCheckpoints)
+            {
+                string recoveredSiteId = checkpointEntry.Key;
+                PreparedSiteCheckpoint saved = checkpointEntry.Value;
+
+                foreach (var expected in saved.ExpectedRecordCounts)
+                {
+                    long actual = restoredManifests
+                        .Where(m => m.TableId == expected.Key)
+                        .Sum(m =>
+                            m.SiteRecordCounts.TryGetValue(
+                                recoveredSiteId, out long count)
+                                ? count
+                                : 0L);
+
+                    if (actual != expected.Value)
+                    {
+                        throw new InvalidOperationException(
+                            $"Recovery mismatch for site {recoveredSiteId}, " +
+                            $"table {expected.Key}: expected {expected.Value}, " +
+                            $"found {actual}.");
+                    }
+                }
+            }
+
+
+            await sharedBatchProcessor.RestorePreparedManifestsAsync(
+                restoredManifests);
+
+            Console.WriteLine(
+                $"Restored {restoredManifests.Count:N0} verified batches.");
+        }
+
+
+        // Flush this site's remaining buffered records to GCS.
+// Do not declare durable preparation complete until
+// all pending batches have been persisted successfully.
+        await sharedBatchProcessor.FlushSiteAsync(siteId);
+
+        Console.WriteLine(
+            $"Site {siteId}: Buffered records flushed to GCS.");
+
+        // Create the checkpoint only after the site's records
+// have been durably flushed to GCS.
+        var sitePreparationCheckpoint = new PreparedSiteCheckpoint
+        {
+            RunId = runId,
+            SiteId = siteId,
+            SiteStartedAtUtc = preparedSiteState.SiteStartedAtUtc,
+            CapturedAtUtc = preparedSiteState.CapturedAtUtc,
+            PreparedAtUtc = DateTimeOffset.UtcNow,
+            ExpectedRecordCounts = preparedSiteState.ExpectedRecordCounts,
+            TableStartedAtUtc = preparedSiteState.TableStartedAtUtc
+        };
+
+
+// Store an immutable site-completion checkpoint.
+        await cloudRecoveryStore.SaveSiteCheckpointAsync(
+            sitePreparationCheckpoint);
+
+        Console.WriteLine(
+            $"Site {siteId}: Preparation checkpoint saved to GCS.");
+
+
         if (!preparedSites.TryAdd(
                 siteId,
                 preparedSiteState))
@@ -1982,6 +2326,7 @@ async Task ProcessSiteAsync(
             throw new InvalidOperationException(
                 $"Site {siteId} was prepared more than once.");
         }
+
 
         Console.WriteLine(
             $"Site {siteId}: Shared-batch preparation " +
@@ -2109,9 +2454,51 @@ for (int offset = 0;
 // COMPLETE SHARED BATCH PREPARATION
 // =========================================================
 
-IReadOnlyList<BigQueryBatchManifest>
-    preparedManifests =
-        await sharedBatchProcessor.CompleteAsync();
+// Finish preparing all batches, including any from failed sites.
+IReadOnlyList<BigQueryBatchManifest> allPreparedManifests =
+    await sharedBatchProcessor.CompleteAsync();
+
+// Only fully prepared sites are eligible for upload.
+// Failed or interrupted sites remain excluded.
+IReadOnlyList<BigQueryBatchManifest> preparedManifests =
+    allPreparedManifests
+        .Where(manifest =>
+            manifest.SiteRecordCounts.Count == 1 &&
+            manifest.SiteRecordCounts.Keys.All(siteId => preparedSites.ContainsKey(siteId)))
+        .ToArray();
+
+// Verify that every successful site's expected records
+// are represented exactly once in the selected manifests.
+foreach (PreparedSiteState site in preparedSites.Values)
+{
+    foreach (var expected in site.ExpectedRecordCounts)
+    {
+        long actual = preparedManifests
+            .Where(manifest =>
+                manifest.TableId == expected.Key)
+            .Sum(manifest =>
+                manifest.SiteRecordCounts.TryGetValue(
+                    site.SiteId, out long count)
+                    ? count
+                    : 0L);
+
+        if (actual != expected.Value)
+        {
+            throw new InvalidOperationException(
+                $"Site {site.SiteId}, table {expected.Key}: " +
+                $"Expected {expected.Value:N0} records, " +
+                $"but found {actual:N0} in prepared batches.");
+        }
+    }
+}
+
+Console.WriteLine(
+    $"Upload-eligible batches: {preparedManifests.Count:N0}");
+
+Console.WriteLine(
+    $"Excluded batches: " +
+    $"{allPreparedManifests.Count - preparedManifests.Count:N0}");
+
 
 Console.WriteLine();
 
@@ -2126,9 +2513,12 @@ foreach (BigQueryBatchManifest manifest
         manifest);
 }
 
-if (failedSites == 0)
+// Seal successfully prepared batches even when some sites failed.
+// Failed sites remain unresolved and must be retried separately.
+if (preparedManifests.Count > 0)
 {
     distributedLock.EnsureHeld();
+
 
     runState = await cloudRunStore.SealForUploadAsync(
         runState,
@@ -2150,7 +2540,9 @@ var batchUploadErrors =
 // UPLOAD PREPARED SHARED BATCHES
 // =========================================================
 
-if (failedSites == 0)
+// Upload the authoritative prepared batches.
+// Individual site failures must not block all uploads.
+if (preparedManifests.Count > 0)
 {
     using var batchUploadSemaphore =
         new SemaphoreSlim(

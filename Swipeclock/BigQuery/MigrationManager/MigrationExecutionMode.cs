@@ -20,8 +20,10 @@ public enum MigrationExecutionMode
     // Preview all eligible test-run records before cleanup.
 // This mode never deletes BigQuery data.
     TestDataCleanupPreview,
-    
+
     // Explicitly authorized cleanup of completed test migrations.
-    TestDataCleanupExecute 
-    
+    TestDataCleanupExecute,
+
+    // Read-only diagnostic for persisted preparation batches.
+    PreparedBatchRecoveryTest
 }

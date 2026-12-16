@@ -59,7 +59,17 @@ public sealed class MigrationCloudRunStore
         {
             // A completed run may be followed by a different
             // site selection only with explicit authorization.
-            if (existing.Phase != MigrationCloudRunPhase.Completed)
+// Explicitly allow replacement of the known interrupted
+// production run. All other incomplete runs must resume.
+            bool retireInterruptedProductionRun =
+                authorizeNewRun &&
+                !testMode &&
+                existing.RunId == Guid.Parse(
+                    "cea27f10-7cf7-4f21-be9b-ed8fc24e4cab") &&
+                existing.Phase == MigrationCloudRunPhase.Preparing;
+
+            if (existing.Phase != MigrationCloudRunPhase.Completed &&
+                !retireInterruptedProductionRun)
             {
                 ValidateConfiguration(
                     existing,
@@ -80,7 +90,7 @@ public sealed class MigrationCloudRunStore
                 // Preserve the completed run's historical records.
                 // The new run will be created below.
             }
-            else
+            else if (!retireInterruptedProductionRun)
             {
                 MigrationCloudRunState resumed = existing with
                 {
