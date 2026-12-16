@@ -301,13 +301,15 @@ switch (executionMode)
 // MIGRATION CONFIGURATION
 // =========================================================
 
-bool testMode = true;
+// Production migration across all configured sites.
+bool testMode = false;
 
 // Hard safety gates. These are intentionally compile-time false in this
 // recovery package. Test-mode migration/recovery can be exercised, but a
 // source edit and review are required before any production migration or
 // destructive cleanup can run.
-const bool productionMigrationEnabled = false;
+// Explicitly enable production migration.
+const bool productionMigrationEnabled = true;
 const bool destructiveCleanupEnabled = false;
 
 // Deprecated compatibility flag. Any true value fails closed;
