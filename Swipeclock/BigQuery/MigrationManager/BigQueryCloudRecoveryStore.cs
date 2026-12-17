@@ -257,8 +257,26 @@ public sealed class BigQueryCloudRecoveryStore
                 await stream.FlushAsync(cancellationToken);
             }
 
-            await VerifyLocalFileAsync(temporaryPath, expectedSha256, cancellationToken);
-            File.Move(temporaryPath, fullPath, overwrite: false);
+// Verify the downloaded payload before making it available locally.
+            await VerifyLocalFileAsync(
+                temporaryPath,
+                expectedSha256,
+                cancellationToken);
+
+            try
+            {
+                // Publish the verified file without overwriting another recovery task.
+                File.Move(temporaryPath, fullPath, overwrite: false);
+            }
+            catch (IOException) when (File.Exists(fullPath))
+            {
+                // Another recovery task may have published the same batch first.
+                // Accept that file only if its contents match the expected SHA-256.
+                await VerifyLocalFileAsync(
+                    fullPath,
+                    expectedSha256,
+                    cancellationToken);
+            }
         }
         finally
         {
